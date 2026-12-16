@@ -1,201 +1,443 @@
 # app/core/watcher.py
-"""文件系统监听与增量入库引擎。
-支持防抖、自动查重、向量计算与级联清理。
-"""
-import time
-import threading
-import queue
-import logging
-import hashlib
-import uuid
-import io
-from pathlib import Path
-from watchdog.events import FileSystemEventHandler
-from sqlalchemy import select
-import cv2
-from PIL import Image
-import imagehash
+"""链接感知的增量入库引擎。
 
-from app.infra.db import SessionLocal
-from app.infra.models import Asset, AssetTag, Face
-from app.infra.lancedb_client import ensure_media_table, ensure_face_table, upsert_rows
+设计要点：
+  1. 多监听根：根目录 + 每个目录链接的真实目标，各自 recursive=True
+     （ReadDirectoryChangesW 不穿透 reparse point，必须这样做）
+  2. 文件稳定性门禁：大小+mtime 连续不变才处理，避免读到半截文件
+  3. 投影回写：复用 MediaIngestor，tags/is_searchable 取 SQLite 真实值
+  4. 人脸链路：可选同步入库
+  5. 重命名保值：move 只改 file_path，标签/建议/人脸/身份全保留
+  6. 删除走管理端 delete_asset：FK 顺序 + 审计有保证
+  7. VLM 标注：本进程独立线程 + 自己的 VlmPool（不跨进程塞 asyncio.Queue）
+  8. 周期补扫：兜住 Windows 事件缓冲溢出导致的丢事件
+     ⚠ 补扫删除有三重护栏：限定监听根 / 空扫描不删 / 数量上限
+"""
+from __future__ import annotations
+
+import logging
+import queue
+import threading
+import time
+import uuid
+from pathlib import Path
+
+from sqlalchemy import or_, select
+from watchdog.events import FileSystemEventHandler
+from watchdog.observers import Observer
+
 from app.core.config import settings
+from app.core.fs_walk import MEDIA_EXT, build_watch_roots, canon, scan_tree, wait_stable
+from app.core.ingest import MediaIngestor
+from app.infra.db import SessionLocal
+from app.infra.lancedb_client import ensure_scalar_indexes
+from app.infra.models import AnnotationSuggestion, Asset
 
 logger = logging.getLogger("watcher")
 
-MEDIA_EXT = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".mp4", ".mov", ".avi", ".mkv", ".webm"}
-
-def sha256(p: Path) -> str:
-    h = hashlib.sha256()
-    with p.open("rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
 
 class DebouncedEventHandler(FileSystemEventHandler):
-    """防抖事件处理器：收集事件，延迟 2 秒后推入队列。"""
-    def __init__(self, event_queue: queue.Queue, debounce_sec: float = 2.0):
-        self.event_queue = event_queue
-        self.debounce_sec = debounce_sec
-        self.events = {}  # path_str -> (event_type, timestamp)
-        self.lock = threading.Lock()
+    """按【真实路径】去重防抖；目录事件单独上报以触发监听根刷新。"""
 
-    def on_any_event(self, event):
-        if event.is_directory:
-            return
-        p = Path(event.src_path)
-        if p.suffix.lower() not in MEDIA_EXT:
-            return
+    def __init__(self, out_q: queue.Queue, debounce_sec: float = 2.0):
+        self.q = out_q
+        self.debounce = debounce_sec
+        self._pending: dict[str, tuple[str, str, str | None, float]] = {}
+        self._lock = threading.Lock()
 
-        if event.event_type == 'moved':
-            # moved 包含 src 和 dest，拆分为 deleted + created
-            with self.lock:
-                self.events[str(Path(event.src_path).resolve())] = ('deleted', time.time())
-                self.events[str(Path(event.dest_path).resolve())] = ('created', time.time())
-            return
+    def _put(self, kind: str, path: str, dest: str | None = None):
+        if kind == "delete":
+            k = canon(path)                      # 文件已不存在，不做 resolve
+        else:
+            try:
+                k = canon(Path(path).resolve())
+            except OSError:
+                k = canon(path)
+        with self._lock:
+            self._pending[k] = (kind, str(path), dest, time.monotonic())
 
-        with self.lock:
-            self.events[str(p.resolve())] = (event.event_type, time.time())
+    # ---- 文件 ----
+    def on_created(self, e):
+        if e.is_directory:
+            self.q.put(("dirchange", str(e.src_path), None))
+        elif Path(e.src_path).suffix.lower() in MEDIA_EXT:
+            self._put("upsert", e.src_path)
+
+    def on_modified(self, e):
+        if not e.is_directory and Path(e.src_path).suffix.lower() in MEDIA_EXT:
+            self._put("upsert", e.src_path)
+
+    def on_deleted(self, e):
+        if e.is_directory:
+            self.q.put(("dirchange", str(e.src_path), None))
+        elif Path(e.src_path).suffix.lower() in MEDIA_EXT:
+            self._put("delete", e.src_path)
+
+    def on_moved(self, e):
+        if e.is_directory:
+            self.q.put(("dirmove", str(e.src_path), str(e.dest_path)))
+            return
+        if Path(e.src_path).suffix.lower() not in MEDIA_EXT:
+            return
+        self._put("move", e.src_path, str(e.dest_path))
 
     def poll(self):
-        """由主循环定期调用，将到期的事件推入队列。"""
-        now = time.time()
-        to_process = []
-        with self.lock:
-            for path_str, (evt, ts) in list(self.events.items()):
-                if now - ts >= self.debounce_sec:
-                    to_process.append((evt, path_str))
-                    del self.events[path_str]
-        for evt, path_str in to_process:
-            self.event_queue.put((evt, path_str))
+        now = time.monotonic()
+        ready = []
+        with self._lock:
+            for k, (kind, path, dest, ts) in list(self._pending.items()):
+                if now - ts >= self.debounce:
+                    ready.append((kind, path, dest))
+                    del self._pending[k]
+        for item in ready:
+            self.q.put(item)
 
 
-def _delete_asset_internal(s, media_tbl, face_tbl, asset_id: str):
-    """内部级联删除：LanceDB + SQLite 关联 + Asset 记录。"""
-    try:
-        media_tbl.delete(f"asset_id = '{asset_id}'")
-        face_tbl.delete(f"asset_id = '{asset_id}'")
-    except Exception as e:
-        logger.warning(f"LanceDB 删除跳过: {e}")
-    
-    s.query(AssetTag).filter(AssetTag.asset_id == asset_id).delete()
-    s.query(Face).filter(Face.asset_id == asset_id).delete()
-    asset = s.get(Asset, asset_id)
-    if asset:
-        s.delete(asset)
+class AnnotationWorker:
+    """进程内标注线程：自己的 VlmPool + 自己的 Session，不阻塞入库主循环。"""
+
+    def __init__(self, media_tbl, providers: list[str], *,
+                 auto_approve: bool = False, max_tags: int = 6,
+                 max_side: int = 768):
+        self.tbl = media_tbl
+        self.providers = providers
+        self.auto_approve = auto_approve
+        self.max_tags = max_tags
+        self.max_side = max_side
+        self.q: queue.Queue = queue.Queue()
+        self._stop = threading.Event()
+        self._th: threading.Thread | None = None
+        self._pool = None
+
+    def start(self):
+        if self._th:
+            return
+        self._th = threading.Thread(target=self._loop, name="vlm-annot", daemon=True)
+        self._th.start()
+        logger.info(f"🧠 标注线程已启动 providers={self.providers} "
+                    f"auto_approve={self.auto_approve}")
+
+    def stop(self):
+        self._stop.set()
+        self.q.put(None)
+        if self._th:
+            self._th.join(timeout=5)
+
+    def submit(self, asset_id: str, path: str):
+        self.q.put((asset_id, path))
+
+    def _ensure_pool(self):
+        if self._pool is None:
+            from app.core.vlm_backends import build_pool
+            self._pool = build_pool(self.providers, concurrency_hint=1,
+                                    max_side=self.max_side)
+        return self._pool
+
+    def _loop(self):
+        while not self._stop.is_set():
+            item = self.q.get()
+            if item is None:
+                break
+            aid, path = item
+            try:
+                self._annotate(aid, path)
+            except Exception as e:
+                logger.warning(f"标注失败 {Path(path).name}: {type(e).__name__}: {e}")
+            finally:
+                self.q.task_done()
+
+    def _annotate(self, aid: str, path: str):
+        p = Path(path)
+        if not p.is_file():
+            return
+        pool = self._ensure_pool()
+        r = pool.caption(p.read_bytes())
+        if not r.tags and not r.description:
+            logger.info(f"  [VLM] 无有效输出: {p.name}")
+            return
+
+        cols = set(AnnotationSuggestion.__table__.columns.keys())
+
+        def mk(kind, value):
+            d = {"suggestion_id": str(uuid.uuid4()), "asset_id": aid,
+                 "kind": kind, "value": value, "source": "ai", "status": "proposed"}
+            return AnnotationSuggestion(**{k: v for k, v in d.items() if k in cols})
+
+        new_ids = []
+        with SessionLocal() as s:
+            if not s.get(Asset, aid):
+                return
+            exist = {(x.kind, x.value) for x in s.execute(
+                select(AnnotationSuggestion).where(
+                    AnnotationSuggestion.asset_id == aid)).scalars().all()}
+            plan = []
+            if r.description:
+                plan.append(("description", r.description))
+            for t in (r.tags or [])[: self.max_tags]:
+                plan.append(("tag", t))
+            for kind, value in plan:
+                if (kind, value) in exist:
+                    continue
+                obj = mk(kind, value)
+                s.add(obj)
+                s.flush()
+                new_ids.append(obj.suggestion_id)
+            s.commit()
+
+        if self.auto_approve and new_ids:
+            from app.modules.annotation.service import (
+                AnnotationService, build_index_propagator)
+            ann = AnnotationService(
+                SessionLocal,
+                propagator=build_index_propagator(SessionLocal, self.tbl))
+            for sid in new_ids:
+                try:
+                    ann.approve(sid, "watcher")
+                except Exception as e:
+                    logger.warning(f"自动批准失败 {sid[:8]}: {e}")
+        logger.info(f"  [VLM] {p.name} 新增建议 {len(new_ids)} 条"
+                    f"{'（已批准）' if self.auto_approve else '（待审核）'}")
 
 
-def _process_video_frames(asset: Asset, p: Path, embedder, media_tbl):
-    """视频抽帧与场景检测（简化版，复用 ingest_all 逻辑）。"""
-    from app.core.scene_detector import detect_scenes
-    try:
-        scenes = detect_scenes(p)
-    except Exception:
-        scenes = [(0.0, 99999.0, f"{asset.asset_id[:8]}s0")]
+class WatchService:
+    def __init__(self, root: Path, *, embedder, media_tbl, face_tbl=None,
+                 face_embedder=None, debounce=2.0, stable_for=1.5,
+                 stable_timeout=180.0, fps=1.0, tags=(), faces=True,
+                 faces_video=False, follow_links=True, max_depth=40,
+                 rescan_interval=300.0, optimize_interval=1800.0,
+                 delete_policy="index_file",
+                 rescan_delete=True, rescan_delete_limit=200,
+                 annotator: AnnotationWorker | None = None):
+        self.root = Path(root).resolve()
+        self.tbl = media_tbl
+        self.ftbl = face_tbl
+        self.debounce = debounce
+        self.stable_for = stable_for
+        self.stable_timeout = stable_timeout
+        self.tags = tuple(tags)
+        self.faces = faces
+        self.faces_video = faces_video
+        self.follow_links = follow_links
+        self.max_depth = max_depth
+        self.rescan_interval = rescan_interval
+        self.optimize_interval = optimize_interval
+        self.delete_policy = delete_policy
+        self.rescan_delete = rescan_delete
+        self.rescan_delete_limit = max(0, int(rescan_delete_limit))
+        self.annotator = annotator
 
-    cap = cv2.VideoCapture(str(p))
-    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
-    frame_interval = max(1, int(fps / 1.0))  # 1 fps
-    rows, frame_idx = [], 0
+        self.ing = MediaIngestor(embedder, media_tbl, fps=fps,
+                                 face_embedder=face_embedder, face_tbl=face_tbl,
+                                 operator="watcher", source="watcher")
+        self.q: queue.Queue = queue.Queue()
+        self.handler = DebouncedEventHandler(self.q, debounce)
+        self.observer = Observer()
+        self._watches: dict[str, object] = {}
+        self._stop = threading.Event()
+        self.stats = {"upsert": 0, "delete": 0, "move": 0, "skip": 0, "error": 0}
+        self._last_rescan = 0.0
+        self._last_optimize = time.monotonic()
 
-    while True:
-        ret, frame = cap.read()
-        if not ret:
-            break
-        if frame_idx % frame_interval == 0:
-            ts = frame_idx / fps
-            scene_id = scenes[-1][2]
-            for s_start, s_end, s_id in scenes:
-                if s_start <= ts <= s_end:
-                    scene_id = s_id
-                    break
-            
-            img = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-            buf = io.BytesIO()
-            img.save(buf, format='JPEG')
-            vec = embedder.embed_image_bytes(buf.getvalue())
-            
-            rows.append({
-                "vector_id": f"{asset.asset_id}_f{frame_idx}", "asset_id": asset.asset_id,
-                "node_id": asset.node_id, "media_type": "video", "vector": vec.tolist(),
-                "model_version": settings.siglip_model_id, "timestamp": ts,
-                "scene_id": scene_id, "frame_index": frame_idx, "tags": [],
-                "duration": asset.duration, "has_mosaic": False, "is_searchable": False
-            })
-        frame_idx += 1
-    cap.release()
-    
-    if rows:
-        upsert_rows(media_tbl, rows)
+    # ---------- 监听根 ----------
+    def refresh_roots(self) -> None:
+        roots, res = build_watch_roots(self.root, follow_links=self.follow_links,
+                                       max_depth=self.max_depth)
+        want = {canon(r): r for r in roots}
+        for k in list(self._watches):
+            if k not in want:
+                try:
+                    self.observer.unschedule(self._watches[k])
+                except Exception:
+                    pass
+                del self._watches[k]
+                logger.info(f"➖ 取消监听 {k}")
+        for k, r in want.items():
+            if k in self._watches:
+                continue
+            try:
+                self._watches[k] = self.observer.schedule(
+                    self.handler, str(r), recursive=True)
+                logger.info(f"➕ 监听 {r}")
+            except Exception as e:
+                logger.warning(f"监听失败 {r}: {type(e).__name__}: {e}")
+        if res.dir_links:
+            logger.info(f"目录链接 {len(res.dir_links)} 个，环路 {len(res.cycles)} 处")
 
+    # ---------- 补扫的作用域 ----------
+    def _scope_prefixes(self, res) -> list[str]:
+        """补扫删除只允许发生在【监听根 + 已发现的链接目标】之内。"""
+        out = [canon(self.root)]
+        for _link, target in res.dir_links:
+            out.append(canon(target))
+        return [p.rstrip("/") for p in out if p]
 
-def process_event(evt_type: str, path_str: str, embedder, media_tbl, face_tbl):
-    """处理单个防抖后的事件。"""
-    p = Path(path_str)
-    logger.info(f"🔥 [{evt_type.upper()}] {p.name}")
+    @staticmethod
+    def _in_scope(key: str, prefixes: list[str]) -> bool:
+        return any(key == p or key.startswith(p + "/") for p in prefixes)
 
-    with SessionLocal() as s:
-        if evt_type in ('created', 'modified'):
+    # ---------- 周期补扫 ----------
+    def rescan(self) -> None:
+        res = scan_tree(self.root, exts=MEDIA_EXT, follow_links=self.follow_links,
+                        max_depth=self.max_depth)
+
+        by_key: dict[str, Path] = {}
+        for p in res.files:
+            try:
+                by_key.setdefault(canon(p.resolve()), p)
+            except OSError:
+                continue
+        found = set(by_key)
+
+        prefixes = self._scope_prefixes(res)
+        with SessionLocal() as s:
+            q = select(Asset.file_path)
+            if prefixes:
+                # SQL 侧先粗筛（ilike 大小写不敏感；'_' 通配只会多取，Python 侧再核准）
+                q = q.where(or_(*[Asset.file_path.ilike(p + "/%") for p in prefixes]))
+            # ★ 修复点：select 单列 → scalars() 产出 str，不能再取 .file_path
+            known_map = {canon(fp): fp for fp in s.execute(q).scalars().all()}
+        known_map = {k: v for k, v in known_map.items()
+                     if self._in_scope(k, prefixes)}
+        known = set(known_map)
+
+        missing = found - known
+        for k in sorted(missing):
+            self.q.put(("upsert", str(by_key[k]), None))
+
+        gone = known - found
+        if not self.rescan_delete:
+            if gone:
+                logger.info(f"🔁 补扫发现 {len(gone)} 个疑似已删资产（--no-rescan-delete，不自动清理）")
+        elif not found and known:
+            logger.error(f"⛔ 补扫扫到 0 个文件但库内有 {len(known)} 个资产 —— "
+                         f"疑似磁盘/junction 掉线，已跳过全部删除以保护数据")
+        elif len(gone) > self.rescan_delete_limit:
+            logger.error(f"⛔ 补扫待删 {len(gone)} 个，超过上限 "
+                         f"{self.rescan_delete_limit}，已跳过。"
+                         f"请人工确认后用 scripts/reconcile.py + cleanup_orphan_assets.py 处理")
+        else:
+            for k in sorted(gone):
+                self.q.put(("delete", known_map[k], None))
+
+        if missing or gone:
+            logger.info(f"🔁 补扫: 待入库 {len(missing)}，疑似已删 {len(gone)}"
+                        f"（作用域内资产 {len(known)}）")
+        self.refresh_roots()
+        self._last_rescan = time.monotonic()
+
+    def maybe_optimize(self) -> None:
+        if time.monotonic() - self._last_optimize < self.optimize_interval:
+            return
+        try:
+            ensure_scalar_indexes(self.tbl)
+            self.tbl.optimize()
+            if self.ftbl is not None:
+                self.ftbl.optimize()
+            logger.info("🧹 索引检查 + 碎片合并完成")
+        except Exception as e:
+            logger.warning(f"optimize 失败: {e}")
+        self._last_optimize = time.monotonic()
+
+    # ---------- 事件处理 ----------
+    def _handle(self, kind: str, path: str, dest: str | None):
+        p = Path(path)
+        if kind == "upsert":
             if not p.is_file():
                 return
-            
-            h = sha256(p)
-            path_posix = p.resolve().as_posix()
-            asset = s.execute(select(Asset).where(
-                (Asset.file_hash == h) | (Asset.file_path == path_posix)
-            )).scalars().first()
-
-            if evt_type == 'modified' and asset and asset.file_hash == h:
-                logger.info(f"  [SKIP] Hash 未变，跳过: {p.name}")
+            if not wait_stable(p, stable_for=self.stable_for,
+                               timeout=self.stable_timeout):
+                logger.warning(f"  [WAIT] 文件未稳定，跳过: {p.name}")
+                self.stats["skip"] += 1
                 return
-
-            if evt_type == 'modified' and asset:
-                logger.info(f"  [UPDATE] 文件内容变化，重新入库: {p.name}")
-                _delete_asset_internal(s, media_tbl, face_tbl, asset.asset_id)
-                asset = None
-
-            if asset is None:
-                is_video = p.suffix.lower() in {".mp4", ".mov", ".avi", ".mkv", ".webm"}
-                if is_video:
-                    cap = cv2.VideoCapture(str(p))
-                    dur = cap.get(cv2.CAP_PROP_FRAME_COUNT) / (cap.get(cv2.CAP_PROP_FPS) or 25.0)
-                    cap.release()
-                    asset = Asset(asset_id=str(uuid.uuid4()), node_id=settings.node_id,
-                                  media_type="video", file_path=path_posix, file_hash=h, duration=dur)
-                else:
-                    with Image.open(p) as img:
-                        w, hh = img.size
-                        ph = str(imagehash.phash(img))
-                    asset = Asset(asset_id=str(uuid.uuid4()), node_id=settings.node_id,
-                                  media_type="image", file_path=path_posix, file_hash=h,
-                                  perceptual_hash=ph, resolution=f"{w}x{hh}")
-                s.add(asset)
-                s.flush()
-                logger.info(f"  [NEW] 资产已创建: {asset.asset_id[:8]}")
-
-            # 写入向量
-            if asset.media_type == "image":
-                vec = embedder.embed_image(p)
-                upsert_rows(media_tbl, [{
-                    "vector_id": asset.asset_id, "asset_id": asset.asset_id, "node_id": asset.node_id,
-                    "media_type": "image", "vector": vec.tolist(), "model_version": settings.siglip_model_id,
-                    "timestamp": None, "scene_id": None, "frame_index": None, "tags": [],
-                    "duration": None, "has_mosaic": False, "is_searchable": False
-                }])
-                # 🚀 触发异步 VLM 标注
-                from app.core.vlm_worker import enqueue_vlm_task
-                enqueue_vlm_task(asset.asset_id, path_posix)
+            out = self.ing.ingest(p, tags=self.tags,
+                                  faces=self.faces, faces_video=self.faces_video)
+            if out.status in ("new", "repair"):
+                self.stats["upsert"] += 1
+                logger.info(f"  [{out.status.upper()}] {p.name} "
+                            f"asset={out.asset_id[:8]} 行={out.n_rows} 人脸={out.n_faces}")
+                if self.annotator and out.media_type == "image":
+                    self.annotator.submit(out.asset_id, str(p.resolve()))
+            elif out.status == "skip":
+                self.stats["skip"] += 1
             else:
-                _process_video_frames(asset, p, embedder, media_tbl)
-                
-            s.commit()
-            logger.info(f"  [OK] 向量入库完成，等待 VLM 标注后可搜")
+                self.stats["error"] += 1
+                logger.warning(f"  [{out.status.upper()}] {p.name}: {out.message}")
 
-        elif evt_type == 'deleted':
-            path_posix = p.resolve().as_posix()
-            asset = s.execute(select(Asset).where(Asset.file_path == path_posix)).scalars().first()
-            if asset:
-                _delete_asset_internal(s, media_tbl, face_tbl, asset.asset_id)
-                s.commit()
-                logger.info(f"  [DELETED] 资产已清理: {asset.asset_id[:8]}")
+        elif kind == "delete":
+            out = self.ing.remove(p, policy=self.delete_policy)
+            if out.status == "missing":
+                # 大小写/分隔符/junction 差异兜底：按 canon 反查 DB 存的路径再删
+                try:
+                    key = canon(p.resolve())
+                except OSError:
+                    key = canon(p)
+                with SessionLocal() as s:
+                    hit = next((fp for fp in
+                                s.execute(select(Asset.file_path)).scalars().all()
+                                if canon(fp) == key), None)
+                if hit:
+                    out = self.ing.remove(Path(hit), policy=self.delete_policy)
+            if out.status == "deleted":
+                self.stats["delete"] += 1
+                logger.info(f"  [DELETED] {p.name} asset={out.asset_id[:8]}")
+
+        elif kind == "move":
+            out = self.ing.move(p, Path(dest))
+            if out.status == "moved":
+                self.stats["move"] += 1
+                logger.info(f"  [MOVED] {p.name} → {Path(dest).name}（标签/人脸保留）")
+            else:
+                self.q.put(("upsert", dest, None))
+
+        elif kind == "dirmove":
+            n = self.ing.rewrite_prefix(p, Path(dest))
+            logger.info(f"  [DIRMOVE] {p} → {dest}，重写 {n} 条路径")
+            self.refresh_roots()
+
+        elif kind == "dirchange":
+            self.refresh_roots()
+
+    # ---------- 主循环 ----------
+    def run(self) -> None:
+        self.refresh_roots()
+        self.observer.start()
+        if self.annotator:
+            self.annotator.start()
+        logger.info(f"✅ Watcher 已启动，监听根 {len(self._watches)} 个。Ctrl+C 停止。")
+        self._last_rescan = time.monotonic()
+        try:
+            while not self._stop.is_set():
+                self.handler.poll()
+                try:
+                    kind, path, dest = self.q.get(timeout=0.5)
+                except queue.Empty:
+                    pass
+                else:
+                    try:
+                        self._handle(kind, path, dest)
+                    except Exception as e:
+                        self.stats["error"] += 1
+                        logger.error(f"处理异常 [{kind}] {path}: {type(e).__name__}: {e}")
+                now = time.monotonic()
+                if self.rescan_interval > 0 and now - self._last_rescan >= self.rescan_interval:
+                    try:
+                        self.rescan()
+                    except Exception as e:
+                        logger.error(f"补扫失败（不影响监听）: {type(e).__name__}: {e}")
+                        self._last_rescan = time.monotonic()
+                self.maybe_optimize()
+        except KeyboardInterrupt:
+            logger.info("🛑 收到中断")
+        finally:
+            self.stop()
+
+    def stop(self):
+        self._stop.set()
+        try:
+            self.observer.stop()
+            self.observer.join(timeout=5)
+        except Exception:
+            pass
+        if self.annotator:
+            self.annotator.stop()
+        logger.info(f"统计: {self.stats}")
