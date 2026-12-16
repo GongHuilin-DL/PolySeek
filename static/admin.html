@@ -1,0 +1,744 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Media Search 管理面板</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: { extend: { colors: {
+                primary: 'rgb(var(--c-primary) / <alpha-value>)',
+                'primary-hover': 'rgb(var(--c-primary-hover) / <alpha-value>)',
+            }}}
+        }
+    </script>
+    <style>
+        ::-webkit-scrollbar { width: 8px; height: 8px; }
+        ::-webkit-scrollbar-track { background: transparent; }
+        ::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 4px; }
+        .dark ::-webkit-scrollbar-thumb { background: #475569; }
+        .tab-active { border-bottom: 2px solid rgb(var(--c-primary)); color: rgb(var(--c-primary)); font-weight: 600; }
+
+        :root, [data-theme="indigo"]  { --c-primary: 79 70 229;   --c-primary-hover: 67 56 202; }
+        [data-theme="emerald"]        { --c-primary: 5 150 105;   --c-primary-hover: 4 120 87; }
+        [data-theme="rose"]           { --c-primary: 225 29 72;   --c-primary-hover: 190 18 60; }
+        [data-theme="amber"]          { --c-primary: 217 119 6;   --c-primary-hover: 180 83 9; }
+        [data-theme="violet"]         { --c-primary: 124 58 237;  --c-primary-hover: 109 40 217; }
+        [data-theme="cyan"]           { --c-primary: 8 145 178;   --c-primary-hover: 14 116 144; }
+        [data-theme="slate"]          { --c-primary: 71 85 105;   --c-primary-hover: 51 65 85; }
+
+        .vbtn { display:inline-flex; align-items:center; justify-content:center; width:34px; height:34px; border-radius:8px; color:#fff; background:rgba(255,255,255,.08); font-size:16px; transition:background .15s; }
+        .vbtn:hover { background:rgba(255,255,255,.22); }
+        #viewer-stage { cursor:grab; }
+        #viewer-stage.grabbing { cursor:grabbing; }
+
+        .sbtn{display:inline-flex;align-items:center;gap:4px;padding:6px 12px;font-size:13px;border-radius:8px;border:1px solid #e2e8f0;background:#fff;color:#334155;transition:all .15s;cursor:pointer;}
+        .dark .sbtn{background:#1e293b;border-color:#334155;color:#cbd5e1;}
+        .sbtn:hover:not(:disabled){border-color:rgb(var(--c-primary));color:rgb(var(--c-primary));}
+        .sbtn:disabled{opacity:.4;cursor:not-allowed;}
+        .sbtn-green{background:#16a34a;border-color:#16a34a;color:#fff;}
+        .sbtn-green:hover:not(:disabled){background:#15803d;border-color:#15803d;color:#fff;}
+        .sbtn-red{background:#dc2626;border-color:#dc2626;color:#fff;}
+        .sbtn-red:hover:not(:disabled){background:#b91c1c;border-color:#b91c1c;color:#fff;}
+        .sbtn-primary{background:rgb(var(--c-primary));border-color:rgb(var(--c-primary));color:#fff;}
+        .sbtn-primary:hover:not(:disabled){background:rgb(var(--c-primary-hover));border-color:rgb(var(--c-primary-hover));color:#fff;}
+    </style>
+</head>
+<body class="bg-slate-50 text-slate-800 dark:bg-slate-900 dark:text-slate-200 font-sans antialiased transition-colors duration-300">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
+        <div class="flex flex-wrap justify-between items-center gap-4 mb-8">
+            <div>
+                <h1 class="text-3xl font-bold text-slate-900 dark:text-white">Media Search 管理面板</h1>
+                <p class="mt-1 text-slate-500 dark:text-slate-400">本地多媒体混合检索平台 · 可视化运维与标注审核</p>
+            </div>
+            <div class="flex items-center gap-3">
+                <button onclick="toggleDarkMode()" title="切换亮/暗模式" class="p-2 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 hover:text-primary transition-colors">
+                    <svg id="icon-dark" xmlns="http://www.w3.org/2000/svg" class="h-5 w-5 hidden dark:block" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364 6.364l-.707-.707M6.343 6.343l-.707-.707m12.728 0l-.707.707M6.343 17.657l-.707.707M16 12a4 4 0 11-8 0 4 4 0 018 0z"/></svg>
+                    <svg id="icon-light" xmlns="http://www.w3.org/2000/svg" class="h-5 w-5 block dark:hidden" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z"/></svg>
+                </button>
+                <select id="theme-select" onchange="onThemeSelectChange(this.value)" title="预设主题" class="text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-slate-600 dark:text-slate-300">
+                    <option value="indigo">靛蓝</option><option value="emerald">翡翠</option><option value="rose">玫瑰</option>
+                    <option value="amber">琥珀</option><option value="violet">紫罗兰</option><option value="cyan">海洋</option>
+                    <option value="slate">石墨</option><option value="custom">自定义</option>
+                </select>
+                <input type="color" id="theme-picker" value="#4f46e5" onchange="applyCustom(this.value)" title="自定义主题色" class="h-9 w-12 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 cursor-pointer p-1">
+            </div>
+        </div>
+
+        <div class="border-b border-slate-200 dark:border-slate-700 mb-6">
+            <nav class="-mb-px flex space-x-8">
+                <button onclick="switchTab('search')" id="tab-search" class="tab-active whitespace-nowrap py-4 px-1 border-b-2 font-medium text-sm transition-colors">🔍 智能搜索</button>
+                <button onclick="switchTab('assets')" id="tab-assets" class="border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:border-slate-300 whitespace-nowrap py-4 px-1 border-b-2 font-medium text-sm transition-colors">📁 资产列表</button>
+                <button onclick="switchTab('suggestions')" id="tab-suggestions" class="border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:border-slate-300 whitespace-nowrap py-4 px-1 border-b-2 font-medium text-sm transition-colors">🏷️ 标注审核</button>
+                <button onclick="switchTab('persons')" id="tab-persons" class="border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:border-slate-300 whitespace-nowrap py-4 px-1 border-b-2 font-medium text-sm transition-colors">👤 人脸身份</button>
+                <button onclick="switchTab('reconcile')" id="tab-reconcile" class="border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:border-slate-300 whitespace-nowrap py-4 px-1 border-b-2 font-medium text-sm transition-colors">📊 对账报告</button>
+            </nav>
+        </div>
+
+        <!-- 搜索面板 -->
+        <div id="panel-search" class="panel space-y-6">
+            <div class="bg-white dark:bg-slate-800 p-6 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700">
+                <div class="grid grid-cols-1 md:grid-cols-12 gap-4 items-end">
+                    <div class="md:col-span-4">
+                        <label class="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">文本描述</label>
+                        <input type="text" id="search-text" placeholder="例如：室内 人物 特写" class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-3 py-2 text-sm">
+                    </div>
+                    <div class="md:col-span-3">
+                        <label class="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">图片搜索</label>
+                        <div class="flex items-center space-x-2">
+                            <input type="file" id="search-image" accept="image/*" class="block w-full text-sm text-slate-500 dark:text-slate-400 file:mr-3 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-sm file:font-semibold file:bg-primary/10 file:text-primary hover:file:bg-primary/20 border border-slate-300 dark:border-slate-600 rounded-lg">
+                            <button onclick="clearImageSearch()" class="text-slate-400 hover:text-red-500 transition-colors p-1" title="清除选择">
+                                <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zM8.707 7.293a1 1 0 00-1.414 1.414L8.586 10l-1.293 1.293a1 1 0 101.414 1.414L10 11.414l1.293 1.293a1 1 0 001.414-1.414L11.414 10l1.293-1.293a1 1 0 00-1.414-1.414L10 8.586 8.707 7.293z" clip-rule="evenodd"/></svg>
+                            </button>
+                        </div>
+                    </div>
+                    <div class="md:col-span-2">
+                        <label class="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">媒体类型</label>
+                        <select id="search-media-type" class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-3 py-2 text-sm">
+                            <option value="">全部</option><option value="image">图片</option><option value="video">视频</option>
+                        </select>
+                    </div>
+                    <div class="md:col-span-3">
+                        <label class="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">标签过滤 (逗号分隔)</label>
+                        <input type="text" id="search-tags" placeholder="例如: 卧室, 吊带" class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-3 py-2 text-sm">
+                    </div>
+                </div>
+                <div class="mt-4 flex flex-wrap justify-end items-center gap-4">
+                    <label class="flex items-center gap-2 cursor-pointer select-none">
+                        <input type="checkbox" id="search-smart-mode" class="sr-only peer">
+                        <div class="relative w-11 h-6 bg-slate-200 peer-focus:outline-none rounded-full peer dark:bg-slate-700 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-slate-600 peer-checked:bg-primary"></div>
+                        <span class="text-sm font-medium text-slate-700 dark:text-slate-300">✨ 智能模式 (AI 改写 & 问答)</span>
+                    </label>
+                    <select id="search-image-mode" class="rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-sm px-3 py-2">
+                        <option value="visual">以图搜图</option><option value="face">以脸搜脸</option>
+                    </select>
+                    <label class="text-sm text-slate-600 dark:text-slate-400">召回上限</label>
+                    <select id="search-topk" class="rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-sm px-3 py-2">
+                        <option value="200">200</option><option value="500">500</option>
+                        <option value="1000" selected>1000</option><option value="2000">2000</option>
+                    </select>
+                    <button onclick="doSearch()" class="inline-flex items-center px-4 py-2 border border-transparent text-sm font-medium rounded-lg shadow-sm text-white bg-primary hover:bg-primary-hover transition-colors">执行搜索</button>
+                </div>
+            </div>
+            <div id="search-results" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6"></div>
+            <div id="search-pagination" class="mt-2"></div>
+        </div>
+
+        <!-- 资产列表面板 -->
+        <div id="panel-assets" class="panel hidden space-y-6">
+            <div class="bg-white dark:bg-slate-800 p-6 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700">
+                <div class="flex flex-wrap gap-4 items-end">
+                    <div><label class="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">媒体类型</label><select id="assets-media-type" class="rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-sm px-3 py-2"><option value="">全部</option><option value="image">图片</option><option value="video">视频</option></select></div>
+                    <div><label class="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">检索状态</label><select id="assets-searchable" class="rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-sm px-3 py-2"><option value="">全部</option><option value="true">可检索</option><option value="false">不可检索</option></select></div>
+                    <div><label class="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">标签</label><input type="text" id="assets-tag" placeholder="精确匹配标签" class="rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-sm px-3 py-2"></div>
+                    <button onclick="loadAssets(1)" class="inline-flex items-center px-4 py-2 border border-transparent text-sm font-medium rounded-lg shadow-sm text-white bg-primary hover:bg-primary-hover transition-colors">查询</button>
+                </div>
+            </div>
+            <div class="bg-white dark:bg-slate-800 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700 overflow-hidden">
+                <div class="overflow-x-auto">
+                    <table class="min-w-full divide-y divide-slate-200 dark:divide-slate-700">
+                        <thead class="bg-slate-50 dark:bg-slate-900"><tr>
+                            <th class="px-6 py-3 text-left text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wider">Asset ID</th>
+                            <th class="px-6 py-3 text-left text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wider">类型</th>
+                            <th class="px-6 py-3 text-left text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wider">文件名</th>
+                            <th class="px-6 py-3 text-left text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wider">标签</th>
+                            <th class="px-6 py-3 text-left text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wider">状态</th>
+                            <th class="px-6 py-3 text-right text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wider">操作</th>
+                        </tr></thead>
+                        <tbody id="assets-tbody" class="bg-white dark:bg-slate-800 divide-y divide-slate-200 dark:divide-slate-700"></tbody>
+                    </table>
+                </div>
+                <div class="px-6 py-4 border-t border-slate-200 dark:border-slate-700"><div id="assets-pagination"></div></div>
+            </div>
+        </div>
+
+        <!-- 标注审核面板 -->
+        <div id="panel-suggestions" class="panel hidden space-y-6">
+            <div class="bg-white dark:bg-slate-800 p-6 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700 flex gap-4 items-end">
+                <div><label class="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">审核状态</label><select id="suggestions-status" class="rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-sm px-3 py-2"><option value="proposed">待审核 (Proposed)</option><option value="approved">已批准 (Approved)</option><option value="rejected">已拒绝 (Rejected)</option></select></div>
+                <button onclick="loadSuggestions(1)" class="inline-flex items-center px-4 py-2 border border-transparent text-sm font-medium rounded-lg shadow-sm text-white bg-primary hover:bg-primary-hover transition-colors">加载列表</button>
+            </div>
+            <div class="bg-white dark:bg-slate-800 p-4 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700 flex flex-wrap items-center gap-2">
+                <button onclick="selectAllSuggestions()" class="sbtn">☑ 全选当前页</button>
+                <button onclick="invertSuggestionSelection()" class="sbtn">⇄ 反选当前页</button>
+                <button onclick="clearSuggestionSelection()" class="sbtn">✕ 清空选择</button>
+                <span id="suggestions-sel-count" class="text-sm text-slate-500 dark:text-slate-400 px-2">已选 0 条</span>
+                <span class="mx-1 h-5 w-px bg-slate-300 dark:bg-slate-600"></span>
+                <button onclick="batchSuggestions('approve','selected')" class="sbtn sbtn-green sug-batch-btn">✔ 批量批准</button>
+                <button onclick="batchSuggestions('reject','selected')" class="sbtn sbtn-red sug-batch-btn">✖ 批量拒绝</button>
+                <span class="mx-1 h-5 w-px bg-slate-300 dark:bg-slate-600"></span>
+                <button onclick="batchSuggestions('approve','all')" class="sbtn sbtn-primary sug-batch-btn">✔✔ 批准全部</button>
+                <button onclick="batchSuggestions('reject','all')" class="sbtn sbtn-red sug-batch-btn">✖✖ 拒绝全部</button>
+                <span id="suggestions-progress" class="text-sm font-medium text-primary px-2"></span>
+            </div>
+            <div class="bg-white dark:bg-slate-800 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700 overflow-hidden">
+                <div class="overflow-x-auto">
+                    <table class="min-w-full divide-y divide-slate-200 dark:divide-slate-700">
+                        <thead class="bg-slate-50 dark:bg-slate-900"><tr>
+                            <th class="px-4 py-3 text-center text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wider">选择</th>
+                            <th class="px-6 py-3 text-left text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wider">Suggestion ID</th>
+                            <th class="px-6 py-3 text-left text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wider">Asset ID</th>
+                            <th class="px-6 py-3 text-left text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wider">类型</th>
+                            <th class="px-6 py-3 text-left text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wider">建议内容</th>
+                            <th class="px-6 py-3 text-left text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wider">状态</th>
+                            <th class="px-6 py-3 text-right text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wider">操作</th>
+                        </tr></thead>
+                        <tbody id="suggestions-tbody" class="bg-white dark:bg-slate-800 divide-y divide-slate-200 dark:divide-slate-700"></tbody>
+                    </table>
+                </div>
+                <div class="px-6 py-4 border-t border-slate-200 dark:border-slate-700"><div id="suggestions-pagination"></div></div>
+            </div>
+        </div>
+
+        <!-- 人脸身份面板 -->
+        <div id="panel-persons" class="panel hidden space-y-6">
+            <div class="bg-white dark:bg-slate-800 p-4 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700 flex flex-wrap items-center gap-3">
+                <button onclick="loadPersons()" class="sbtn sbtn-primary">🔄 刷新</button>
+                <span class="h-5 w-px bg-slate-300 dark:bg-slate-600"></span>
+                <button id="btn-merge-mode" onclick="toggleMergeMode()" class="sbtn">☑ 合并模式</button>
+                <span id="merge-toolbar" class="hidden flex items-center gap-2">
+                    <span id="merge-count" class="text-sm text-primary font-medium">已选 0</span>
+                    <span class="text-sm text-slate-500">合并到</span>
+                    <select id="merge-target" class="rounded border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-sm px-2 py-1"></select>
+                    <button onclick="executeMerge()" class="sbtn sbtn-green">✔ 确认合并</button>
+                    <button onclick="cancelMergeMode()" class="sbtn">取消</button>
+                </span>
+            </div>
+            <div id="split-toolbar" class="hidden bg-white dark:bg-slate-800 p-3 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700 flex items-center gap-3">
+                <span id="split-info" class="text-sm text-slate-600 dark:text-slate-300"></span>
+                <button onclick="executeSplit()" class="sbtn sbtn-green">✔ 拆分为新身份</button>
+                <button onclick="cancelSplitMode()" class="sbtn">取消</button>
+            </div>
+            <div id="persons-list" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6"></div>
+            <div id="persons-pagination"></div>
+        </div>
+
+        <!-- 对账报告面板 -->
+        <div id="panel-reconcile" class="panel hidden space-y-6">
+            <div class="bg-white dark:bg-slate-800 p-6 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700">
+                <button onclick="loadReconcile()" class="inline-flex items-center px-4 py-2 border border-transparent text-sm font-medium rounded-lg shadow-sm text-white bg-primary hover:bg-primary-hover transition-colors">生成最新对账报告</button>
+            </div>
+            <div id="reconcile-report" class="space-y-6"></div>
+        </div>
+    </div>
+
+    <!-- Lightbox 图像查看器 -->
+    <div id="viewer-overlay" class="fixed inset-0 z-50 hidden bg-black/95 select-none">
+        <div class="absolute top-0 left-0 right-0 z-20 flex items-center justify-between px-4 py-2 bg-gradient-to-b from-black/80 to-transparent text-white">
+            <div id="viewer-title" class="text-sm font-medium truncate pr-4"></div>
+            <div class="flex items-center gap-1">
+                <button onclick="viewerRotate(-90)" class="vbtn" title="逆时针 (L)">⟲</button>
+                <button onclick="viewerRotate(90)"  class="vbtn" title="顺时针 (R)">⟳</button>
+                <button onclick="viewerZoom(1/1.25)" class="vbtn" title="缩小 (-)">−</button>
+                <span id="viewer-zoom-label" class="text-xs w-12 text-center text-white/80">100%</span>
+                <button onclick="viewerZoom(1.25)" class="vbtn" title="放大 (+)">＋</button>
+                <button onclick="viewerFit()" class="vbtn" title="适应 (0)">⤢</button>
+                <button onclick="viewerActual()" class="vbtn" title="1:1 (1)">1:1</button>
+                <button onclick="viewerFullscreen()" class="vbtn" title="全屏 (F)">⛶</button>
+                <button onclick="closeViewer()" class="vbtn" title="关闭 (Esc)">✕</button>
+            </div>
+        </div>
+        <button onclick="viewerPrev()" class="absolute left-3 top-1/2 -translate-y-1/2 z-20 w-11 h-11 rounded-full bg-black/50 hover:bg-black/80 text-white text-2xl flex items-center justify-center" title="上一张 (←)">‹</button>
+        <button onclick="viewerNext()" class="absolute right-3 top-1/2 -translate-y-1/2 z-20 w-11 h-11 rounded-full bg-black/50 hover:bg-black/80 text-white text-2xl flex items-center justify-center" title="下一张 (→)">›</button>
+        <div id="viewer-stage" class="absolute inset-0 z-10 flex items-center justify-center overflow-hidden pt-12 pb-10">
+            <img id="viewer-img" class="max-w-none max-h-none" draggable="false" alt="">
+            <video id="viewer-video" class="hidden max-w-full max-h-full" controls></video>
+        </div>
+        <div id="viewer-info" class="absolute bottom-0 left-0 right-0 z-20 px-4 py-2 bg-gradient-to-t from-black/80 to-transparent text-white/80 text-xs truncate"></div>
+    </div>
+
+    <!-- 视频片段播放器 -->
+    <div id="segment-player" class="fixed inset-0 z-50 hidden bg-black/95 select-none flex items-center justify-center">
+        <div class="absolute top-0 left-0 right-0 z-20 flex items-center justify-between px-4 py-2 bg-gradient-to-b from-black/80 to-transparent text-white">
+            <div id="segment-player-title" class="text-sm font-medium truncate pr-4"></div>
+            <button onclick="closeSegmentPlayer()" class="vbtn" title="关闭 (Esc)">✕</button>
+        </div>
+        <video id="segment-player-video" class="max-w-full max-h-full" controls autoplay></video>
+    </div>
+
+<script>
+const API_BASE = window.location.origin;
+const THEME_PRESETS = { indigo:'#4f46e5', emerald:'#059669', rose:'#e11d48', amber:'#d97706', violet:'#7c3aed', cyan:'#0891b2', slate:'#475569' };
+
+/* ============ 主题系统 ============ */
+function hexToTriplet(hex){ hex=hex.replace('#',''); return parseInt(hex.substr(0,2),16)+' '+parseInt(hex.substr(2,2),16)+' '+parseInt(hex.substr(4,2),16); }
+function shadeHex(hex,amt){ hex=hex.replace('#',''); let r=parseInt(hex.substr(0,2),16),g=parseInt(hex.substr(2,2),16),b=parseInt(hex.substr(4,2),16); const f=v=>Math.max(0,Math.min(255,Math.round(v*(1+amt)))).toString(16).padStart(2,'0'); return '#'+f(r)+f(g)+f(b); }
+function setThemeColor(hex){ const st=document.documentElement.style; st.setProperty('--c-primary',hexToTriplet(hex)); st.setProperty('--c-primary-hover',hexToTriplet(shadeHex(hex,-0.18))); }
+function clearInlineThemeVars(){ ['--c-primary','--c-primary-hover'].forEach(v=>document.documentElement.style.removeProperty(v)); }
+function applyPreset(key){ clearInlineThemeVars(); document.documentElement.dataset.theme=key; document.getElementById('theme-picker').value=THEME_PRESETS[key]; localStorage.setItem('ms-theme-key',key); }
+function applyCustom(hex){ document.documentElement.dataset.theme='custom'; setThemeColor(hex); document.getElementById('theme-select').value='custom'; localStorage.setItem('ms-theme-key','custom'); localStorage.setItem('ms-theme-custom',hex); }
+function onThemeSelectChange(v){ if(v==='custom'){ applyCustom(document.getElementById('theme-picker').value); } else { applyPreset(v); } }
+function toggleDarkMode(){ const r=document.documentElement; r.classList.toggle('dark'); localStorage.setItem('ms-theme-mode', r.classList.contains('dark')?'dark':'light'); }
+function initTheme(){
+    const mode=localStorage.getItem('ms-theme-mode')||'light'; if(mode==='dark') document.documentElement.classList.add('dark');
+    const key=localStorage.getItem('ms-theme-key')||'indigo'; const custom=localStorage.getItem('ms-theme-custom')||THEME_PRESETS.indigo;
+    document.getElementById('theme-picker').value=custom;
+    if(key==='custom'){ applyCustom(custom); } else { applyPreset(key); document.getElementById('theme-select').value=key; }
+}
+
+/* ============ 全局状态 ============ */
+let assetsState={page:1,pageSize:20,total:0};
+let searchState={items:[],page:1,pageSize:20,ai_summary:null,cognitive_plan:null};
+let suggestionsState={items:[],page:1,pageSize:50,total:0};
+let personsState={items:[],page:1,pageSize:12};
+let suggestionsSelected=new Set(), suggestionsBusy=false;
+let personMode='normal', mergeSelected=new Set(), splitPersonId=null, splitSelected=new Set();
+
+function switchTab(name){
+    document.querySelectorAll('.panel').forEach(p=>{p.classList.add('hidden');p.classList.remove('block');});
+    document.getElementById('panel-'+name).classList.remove('hidden'); document.getElementById('panel-'+name).classList.add('block');
+    document.querySelectorAll('nav button').forEach(b=>{b.classList.remove('tab-active');b.classList.add('border-transparent','text-slate-500','dark:text-slate-400');});
+    const ab=document.getElementById('tab-'+name); ab.classList.add('tab-active'); ab.classList.remove('border-transparent','text-slate-500','dark:text-slate-400');
+    if(name==='assets' && assetsState.total===0) loadAssets(1);
+    if(name==='suggestions') loadSuggestions(1);
+    if(name==='persons') loadPersons();
+}
+
+function buildPager(page,totalPages,total,prefix){
+    if(totalPages<=0) return '';
+    return `<div class="flex flex-wrap items-center justify-between gap-3">
+        <p class="text-sm text-slate-600 dark:text-slate-400">共 <span class="font-medium">${total}</span> 条，第 <span class="font-medium">${page}</span> / ${totalPages} 页</p>
+        <div class="flex items-center gap-2">
+            <button onclick="${prefix}Go(${page-1})" ${page<=1?'disabled':''} class="px-3 py-1.5 text-sm border border-slate-300 dark:border-slate-600 rounded-md bg-white dark:bg-slate-800 hover:border-primary hover:text-primary disabled:opacity-40 disabled:cursor-not-allowed transition-colors">上一页</button>
+            <button onclick="${prefix}Go(${page+1})" ${page>=totalPages?'disabled':''} class="px-3 py-1.5 text-sm border border-slate-300 dark:border-slate-600 rounded-md bg-white dark:bg-slate-800 hover:border-primary hover:text-primary disabled:opacity-40 disabled:cursor-not-allowed transition-colors">下一页</button>
+            <span class="text-sm text-slate-500 dark:text-slate-400 ml-2">跳至</span>
+            <input type="number" id="${prefix}-jump" min="1" max="${totalPages}" value="${page}" class="w-16 px-2 py-1.5 text-sm border border-slate-300 dark:border-slate-600 rounded-md text-center bg-white dark:bg-slate-800" onkeydown="if(event.key==='Enter')${prefix}Jump(${totalPages})">
+            <button onclick="${prefix}Jump(${totalPages})" class="px-3 py-1.5 text-sm rounded-md bg-primary hover:bg-primary-hover text-white transition-colors">跳转</button>
+        </div></div>`;
+}
+
+function mediaPreview(url,mediaType,timestamp,cls){
+    if(!url) return `<div class="${cls} flex items-center justify-center text-slate-400 text-sm">无预览</div>`;
+    if(mediaType==='video'){ const t=(timestamp!==null&&timestamp!==undefined)?timestamp:0.1; return `<video src="${url}#t=${t}" controls preload="metadata" class="${cls} bg-black"></video>`; }
+    return `<img src="${url}" class="${cls} object-cover" onerror="this.remove()">`;
+}
+function chanName(c){ return {visual:'图像相似',semantic:'文本相关',filter:'标签命中',face:'人脸相似'}[c]||c; }
+
+/* ============ 搜索 ============ */
+function clearImageSearch(){ document.getElementById('search-image').value=''; }
+async function doSearch(){
+    const text=document.getElementById('search-text').value.trim();
+    const imageFile=document.getElementById('search-image').files[0];
+    const mediaType=document.getElementById('search-media-type').value;
+    const tags=document.getElementById('search-tags').value.split(',').map(t=>t.trim()).filter(t=>t);
+    if(!text && !imageFile && tags.length===0 && !mediaType){ alert('请至少输入文本、上传图片或选择过滤条件'); return; }
+    const payload={ top_k:parseInt(document.getElementById('search-topk').value), per_asset_limit:1 };
+    if(text) payload.semantic_text=text;
+    const filters={}; if(tags.length>0) filters.tags_any=tags; if(mediaType) filters.media_type=mediaType;
+    if(Object.keys(filters).length>0) payload.filters=filters;
+    document.getElementById('search-results').innerHTML='<div class="col-span-full text-center py-12 text-slate-500">搜索中...</div>';
+    document.getElementById('search-pagination').innerHTML='';
+    if(imageFile){ const reader=new FileReader(); reader.onload=async e=>{ const b64=e.target.result.split(',')[1]; const imgMode=document.getElementById('search-image-mode').value; if(imgMode==='face') payload.face_image=b64; else payload.visual_image=b64; await executeSearch(payload); }; reader.readAsDataURL(imageFile); }
+    else { await executeSearch(payload); }
+}
+async function executeSearch(payload){
+    const isSmart=document.getElementById('search-smart-mode').checked;
+    const endpoint=isSmart?'/api/smart_search':'/api/search';
+    let reqBody=payload;
+    if(isSmart){ reqBody={text:payload.semantic_text||null,image:payload.visual_image||null,face_image:payload.face_image||null,enable_rag:true,top_k:payload.top_k}; }
+    try{
+        const res=await fetch(API_BASE+endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(reqBody)});
+        if(!res.ok){ const err=await res.json().catch(()=>({})); throw new Error('HTTP '+res.status+': '+JSON.stringify(err.detail||err)); }
+        const data=await res.json();
+        if(isSmart){ searchState.items=data.search_result?.items||[]; searchState.ai_summary=data.ai_summary; searchState.cognitive_plan=data.cognitive_plan; }
+        else { searchState.items=data.items||[]; searchState.ai_summary=null; searchState.cognitive_plan=null; }
+        searchState.page=1; renderSearchPage();
+    }catch(err){ document.getElementById('search-results').innerHTML=`<div class="col-span-full text-center py-12 text-red-500">搜索失败: ${err.message}</div>`; }
+}
+function renderSearchPage(){
+    const {items,page,pageSize}=searchState;
+    const div=document.getElementById('search-results'), pag=document.getElementById('search-pagination');
+    if(!items.length){ setViewerItems([]); div.innerHTML='<div class="col-span-full text-center py-12 text-slate-500 bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700">无匹配结果</div>'; pag.innerHTML=''; return; }
+    const totalPages=Math.ceil(items.length/pageSize);
+    const start=(page-1)*pageSize;
+    const pageItems=items.slice(start,start+pageSize);
+    setViewerItems(pageItems);
+    
+    let aiHeader='';
+    if(searchState.cognitive_plan || searchState.ai_summary){
+        const plan=searchState.cognitive_plan||{};
+        const tagsHtml=(plan.extracted_tags||[]).map(t=>`<span class="px-2 py-1 bg-indigo-100 text-indigo-800 dark:bg-indigo-900/40 dark:text-indigo-300 text-xs rounded-full">${t}</span>`).join(' ');
+        aiHeader=`<div class="col-span-full mb-6 p-5 bg-gradient-to-r from-indigo-50 to-purple-50 dark:from-indigo-900/20 dark:to-purple-900/20 border border-indigo-200 dark:border-indigo-800 rounded-xl shadow-sm">
+            <div class="flex items-center gap-2 mb-3"><span class="text-xl">🤖</span><h3 class="font-bold text-indigo-900 dark:text-indigo-200">AI 认知引擎</h3></div>
+            ${plan.rewritten_text?`<div class="mb-3 text-sm text-slate-600 dark:text-slate-300"><span class="font-semibold text-slate-800 dark:text-slate-100">🔍 语义改写：</span>${plan.rewritten_text}</div>`:''}
+            ${tagsHtml?`<div class="mb-4 flex flex-wrap gap-2"><span class="font-semibold text-sm text-slate-800 dark:text-slate-100 mr-1">🏷️ 提取标签：</span>${tagsHtml}</div>`:''}
+            ${searchState.ai_summary?`<div class="mt-4 pt-4 border-t border-indigo-200 dark:border-indigo-700"><div class="flex items-center gap-2 mb-2"><span class="text-lg">💡</span><h4 class="font-semibold text-purple-900 dark:text-purple-200">RAG 场景总结</h4></div><p class="text-sm text-slate-700 dark:text-slate-300 leading-relaxed whitespace-pre-line">${searchState.ai_summary}</p></div>`:''}
+        </div>`;
+    }
+
+    div.innerHTML=aiHeader + pageItems.map((item,i)=>{
+        const hasPath=item.file_path && item.file_path!=='undefined';
+        const url=hasPath?`${API_BASE}/api/preview?path=${encodeURIComponent(item.file_path)}`:'';
+        const isImg=item.media_type!=='video';
+        const hasFaces=(item.matched_faces||[]).length>0;
+        const fitCls=hasFaces?'object-contain bg-black':'object-cover';
+        const segBtns=(item.media_type==='video' && (item.matched_segments||[]).length)?`<div class="flex flex-wrap gap-1 mt-2">${(item.matched_segments||[]).slice(0,4).map(sg=>`<button onclick="event.stopPropagation();openSegmentPlayer('${url.replace(/'/g,"\\'")}', ${sg.timestamp}, '${(item.title||item.asset_id).replace(/'/g,"\\'")} · ${sg.scene_id}')" class="px-1.5 py-0.5 text-[10px] rounded bg-primary/10 text-primary hover:bg-primary/20" title="跳到 ${sg.timestamp}s">▶ ${(sg.timestamp||0).toFixed(1)}s</button>`).join('')}${(item.matched_segments||[]).length>4?`<span class="text-[10px] text-slate-400">+${item.matched_segments.length-4}</span>`:''}</div>`:'';
+        return `<div class="bg-white dark:bg-slate-800 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700 overflow-hidden hover:shadow-md transition-shadow">
+            <div class="relative w-full h-48 bg-slate-100 dark:bg-slate-700 ${isImg?'cursor-pointer':''}" ${isImg?`data-vi="${i}"`:''}>
+                <div class="absolute inset-0 flex items-center justify-center text-slate-400 text-sm">无预览</div>
+                <div class="relative w-full h-full" data-face-container>
+                    ${isImg?`<img src="${url}" class="w-full h-48 ${fitCls}" onerror="this.remove()">`:`<video src="${url}#t=${item.timestamp||0.1}" controls preload="metadata" class="w-full h-48 bg-black"></video>`}
+                </div>
+                <div class="absolute top-2 left-2 bg-primary text-white text-xs px-2 py-1 rounded-full">#${start+i+1}</div>
+                <div class="absolute top-2 right-2 bg-black/60 text-white text-xs px-2 py-1 rounded-full">${item.media_type==='video'?'🎬 视频':'🖼️ 图片'}${hasFaces?` · 👤 ${item.matched_faces.length}`:''}</div>
+            </div>
+            <div class="p-4">
+                <div class="font-semibold truncate mb-2" title="${item.title||item.asset_id}">${item.title||item.asset_id.substring(0,8)+'...'}</div>
+                <div class="flex flex-wrap gap-1 mb-3">${(item.tags||[]).slice(0,3).map(t=>`<span class="px-2 py-0.5 rounded text-xs font-medium bg-primary/10 text-primary">${t}</span>`).join('')}${(item.tags||[]).length>3?`<span class="px-2 py-0.5 rounded text-xs bg-slate-100 dark:bg-slate-700 text-slate-500 dark:text-slate-400">+${item.tags.length-3}</span>`:''}</div>
+                <div class="text-xs text-slate-500 dark:text-slate-400 space-y-1">
+                    <div class="flex justify-between"><span>综合排名分</span><span class="font-medium text-primary">${(item.rrf_score??0).toFixed(4)}</span></div>
+                    ${(item.sources||[]).map(s=>`<div class="flex justify-between"><span>${chanName(s.channel)}</span><span class="font-mono">${s.score.toFixed(3)}</span></div>`).join('')}
+                    ${item.scene_id?`<div>场景: <span class="font-mono">${item.scene_id}</span></div>`:''}
+                    ${item.timestamp!=null?`<div>命中时间: ${item.timestamp.toFixed(1)}s</div>`:''}
+                    ${item.matched_segment_count>1?`<div class="text-primary font-medium">✨ 折叠: ${item.matched_segment_count} 个片段</div>`:''}
+                </div>
+                ${segBtns}
+            </div>
+        </div>`;
+    }).join('');
+    pag.innerHTML=buildPager(page,totalPages,items.length,'search');
+    requestAnimationFrame(()=>{ pageItems.forEach((it,i)=>{ if((it.matched_faces||[]).length){ const card=div.querySelectorAll('.bg-white.dark\\:bg-slate-800')[i]; if(!card)return; const img=card.querySelector('img'); const cont=card.querySelector('[data-face-container]'); if(img&&cont) drawFaceBoxes(img,cont,it.matched_faces); } }); });
+}
+function searchGo(p){ const tp=Math.ceil(searchState.items.length/searchState.pageSize)||1; searchState.page=Math.min(Math.max(1,p),tp); renderSearchPage(); window.scrollTo({top:0,behavior:'smooth'}); }
+function searchJump(max){ let t=parseInt(document.getElementById('search-jump').value); if(isNaN(t))t=1; searchGo(Math.min(Math.max(1,t),max)); }
+
+/* ============ 资产（服务端分页） ============ */
+async function loadAssets(page=1){
+    assetsState.page=page;
+    const mt=document.getElementById('assets-media-type').value, sc=document.getElementById('assets-searchable').value, tg=document.getElementById('assets-tag').value;
+    const params=new URLSearchParams({page,page_size:assetsState.pageSize});
+    if(mt)params.append('media_type',mt); if(sc)params.append('is_searchable',sc); if(tg)params.append('tag',tg);
+    const tbody=document.getElementById('assets-tbody');
+    tbody.innerHTML='<tr><td colspan="6" class="px-6 py-12 text-center text-slate-500">加载中...</td></tr>';
+    try{
+        const res=await fetch(API_BASE+'/api/admin/assets?'+params);
+        const data=await res.json();
+        assetsState.total=data.total;
+        renderAssetsTable(data.items||[]); renderAssetsPagination();
+    }catch(err){ tbody.innerHTML=`<tr><td colspan="6" class="px-6 py-12 text-center text-red-500">加载失败: ${err.message}</td></tr>`; }
+}
+function renderAssetsTable(items){
+    const tbody=document.getElementById('assets-tbody');
+    if(!items.length){ tbody.innerHTML='<tr><td colspan="6" class="px-6 py-12 text-center text-slate-500">暂无资产数据</td></tr>'; return; }
+    tbody.innerHTML=items.map(it=>`<tr class="hover:bg-slate-50 dark:hover:bg-slate-700/50 transition-colors">
+        <td class="px-6 py-4 whitespace-nowrap text-sm font-mono text-slate-600 dark:text-slate-300">${it.asset_id.substring(0,8)}...</td>
+        <td class="px-6 py-4 whitespace-nowrap text-sm"><span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium ${it.media_type==='video'?'bg-purple-100 text-purple-800 dark:bg-purple-900/40 dark:text-purple-300':'bg-blue-100 text-blue-800 dark:bg-blue-900/40 dark:text-blue-300'}">${it.media_type==='video'?'视频':'图片'}</span></td>
+        <td class="px-6 py-4 text-sm text-slate-700 dark:text-slate-300 truncate max-w-xs" title="${it.file_path}">${it.file_path?it.file_path.split(/[/\\]/).pop():'未知'}</td>
+        <td class="px-6 py-4 text-sm text-slate-600 dark:text-slate-400">${(it.tags||[]).join(', ')||'-'}</td>
+        <td class="px-6 py-4 whitespace-nowrap text-sm">${it.is_searchable?'<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-green-100 text-green-800 dark:bg-green-900/40 dark:text-green-300">可检索</span>':'<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-slate-100 text-slate-600 dark:bg-slate-700 dark:text-slate-400">隐藏</span>'}</td>
+        <td class="px-6 py-4 whitespace-nowrap text-right text-sm font-medium"><button onclick="deleteAsset('${it.asset_id}')" class="text-red-600 hover:text-red-900 dark:text-red-400 transition-colors">删除</button></td>
+    </tr>`).join('');
+}
+function renderAssetsPagination(){ const {page,pageSize,total}=assetsState; const totalPages=Math.ceil(total/pageSize)||1; document.getElementById('assets-pagination').innerHTML=total===0?'':buildPager(page,totalPages,total,'assets'); }
+function assetsGo(p){ const tp=Math.ceil(assetsState.total/assetsState.pageSize)||1; loadAssets(Math.min(Math.max(1,p),tp)); }
+function assetsJump(max){ let t=parseInt(document.getElementById('assets-jump').value); if(isNaN(t))t=1; assetsGo(Math.min(Math.max(1,t),max)); }
+async function deleteAsset(id){ if(!confirm('确认删除此资产？(软删除)'))return; try{ const res=await fetch(`${API_BASE}/api/admin/assets/${id}?policy=soft`,{method:'DELETE'}); if(!res.ok)throw new Error('删除失败'); alert('删除成功'); loadAssets(assetsState.page); }catch(err){ alert('删除失败: '+err.message); } }
+
+/* ============ 标注审核（服务端分页 + 批量） ============ */
+async function loadSuggestions(page=1){
+    suggestionsState.page=page;
+    const status=document.getElementById('suggestions-status').value;
+    const tbody=document.getElementById('suggestions-tbody');
+    tbody.innerHTML='<tr><td colspan="7" class="px-6 py-12 text-center text-slate-500">加载中...</td></tr>';
+    document.getElementById('suggestions-pagination').innerHTML='';
+    clearSuggestionSelection();
+    const params=new URLSearchParams({page,page_size:suggestionsState.pageSize});
+    if(status) params.append('status',status);
+    try{
+        const res=await fetch(`${API_BASE}/api/admin/suggestions?${params}`);
+        if(!res.ok){ const errData=await res.json().catch(()=>({})); throw new Error(`HTTP ${res.status}: ${JSON.stringify(errData.detail||errData)}`); }
+        const data=await res.json();
+        suggestionsState.items=data.items||[]; suggestionsState.total=data.total||0;
+        renderSuggestionsPage();
+    }catch(err){ tbody.innerHTML=`<tr><td colspan="7" class="px-6 py-12 text-center text-red-500">加载失败: ${err.message}</td></tr>`; }
+}
+function renderSuggestionsPage(){
+    const {items,page,pageSize,total}=suggestionsState;
+    const tbody=document.getElementById('suggestions-tbody'), pag=document.getElementById('suggestions-pagination');
+    updateSelectionButtons();
+    if(!items.length){ tbody.innerHTML='<tr><td colspan="7" class="px-6 py-12 text-center text-slate-500">暂无审核建议</td></tr>'; pag.innerHTML=''; return; }
+    const totalPages=Math.ceil(total/pageSize)||1;
+    tbody.innerHTML=items.map(sug=>{
+        const checked=suggestionsSelected.has(sug.suggestion_id);
+        const badge=sug.status==='proposed'?'<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-yellow-100 text-yellow-800 dark:bg-yellow-900/40 dark:text-yellow-300">待审核</span>':sug.status==='approved'?'<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-green-100 text-green-800 dark:bg-green-900/40 dark:text-green-300">已批准</span>':'<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-red-100 text-red-800 dark:bg-red-900/40 dark:text-red-300">已拒绝</span>';
+        return `<tr onclick="toggleSuggestionSel('${sug.suggestion_id}')" class="cursor-pointer ${checked?'bg-primary/10 dark:bg-primary/20':'hover:bg-slate-50 dark:hover:bg-slate-700/50'} transition-colors">
+            <td class="px-4 py-4 whitespace-nowrap text-center" onclick="event.stopPropagation()"><input type="checkbox" ${checked?'checked':''} onchange="toggleSuggestionSel('${sug.suggestion_id}')" class="w-4 h-4 cursor-pointer" style="accent-color:rgb(var(--c-primary))"></td>
+            <td class="px-6 py-4 whitespace-nowrap text-sm font-mono text-slate-600 dark:text-slate-300">${sug.suggestion_id.substring(0,8)}...</td>
+            <td class="px-6 py-4 whitespace-nowrap text-sm font-mono text-slate-600 dark:text-slate-300">${sug.asset_id.substring(0,8)}...</td>
+            <td class="px-6 py-4 whitespace-nowrap text-sm text-slate-900 dark:text-slate-100 capitalize">${sug.kind}</td>
+            <td class="px-6 py-4 text-sm text-slate-700 dark:text-slate-300 max-w-md truncate" title="${sug.value}">${sug.value}</td>
+            <td class="px-6 py-4 whitespace-nowrap text-sm">${badge}</td>
+            <td class="px-6 py-4 whitespace-nowrap text-right text-sm font-medium" onclick="event.stopPropagation()">${sug.status==='proposed'?`<span class="space-x-3"><button onclick="approveSuggestion('${sug.suggestion_id}')" class="text-green-600 hover:text-green-900 dark:text-green-400 font-semibold">批准</button><button onclick="rejectSuggestion('${sug.suggestion_id}')" class="text-red-600 hover:text-red-900 dark:text-red-400 font-semibold">拒绝</button></span>`:`<span class="text-slate-400">审核人: ${sug.reviewer||'未知'}</span>`}</td>
+        </tr>`;
+    }).join('');
+    pag.innerHTML=buildPager(page,totalPages,total,'suggestions');
+}
+function suggestionsGo(p){ const tp=Math.ceil(suggestionsState.total/suggestionsState.pageSize)||1; loadSuggestions(Math.min(Math.max(1,p),tp)); }
+function suggestionsJump(max){ let t=parseInt(document.getElementById('suggestions-jump').value); if(isNaN(t))t=1; suggestionsGo(Math.min(Math.max(1,t),max)); }
+function toggleSuggestionSel(id){ if(suggestionsSelected.has(id)) suggestionsSelected.delete(id); else suggestionsSelected.add(id); renderSuggestionsPage(); }
+function selectAllSuggestions(){ suggestionsState.items.forEach(s=>suggestionsSelected.add(s.suggestion_id)); renderSuggestionsPage(); }
+function invertSuggestionSelection(){ suggestionsState.items.forEach(s=>{ if(suggestionsSelected.has(s.suggestion_id)) suggestionsSelected.delete(s.suggestion_id); else suggestionsSelected.add(s.suggestion_id); }); renderSuggestionsPage(); }
+function clearSuggestionSelection(){ suggestionsSelected.clear(); updateSelectionButtons(); if(suggestionsState.items.length) renderSuggestionsPage(); }
+function updateSelectionButtons(){ const el=document.getElementById('suggestions-sel-count'); if(el) el.textContent=`已选 ${suggestionsSelected.size} 条`; }
+function setSuggestionsBusy(busy,msg){ suggestionsBusy=busy; const el=document.getElementById('suggestions-progress'); if(el) el.textContent=msg||''; document.querySelectorAll('.sug-batch-btn').forEach(b=>b.disabled=busy); }
+async function batchSuggestions(action,scope){
+    if(suggestionsBusy) return;
+    let ids=scope==='selected'?[...suggestionsSelected]:suggestionsState.items.map(s=>s.suggestion_id);
+    if(!ids.length){ alert(scope==='selected'?'请先勾选条目':'当前没有条目'); return; }
+    const verb=action==='approve'?'批准':'拒绝';
+    if(!confirm(`确认${verb} ${ids.length} 条建议？\n（大批量建议改用 scripts/approve_all_ai.py）`)) return;
+    setSuggestionsBusy(true,`${verb}中 0/${ids.length}`);
+    let ok=0,fail=0,idx=0; const CONC=5;
+    async function worker(){ while(idx<ids.length){ const id=ids[idx++]; try{ const res=await fetch(`${API_BASE}/api/admin/suggestions/${id}/${action}?reviewer=admin`,{method:'POST'}); if(res.ok)ok++; else fail++; }catch(e){ fail++; } setSuggestionsBusy(true,`${verb}中 ${ok+fail}/${ids.length}`); } }
+    await Promise.all(Array.from({length:Math.min(CONC,ids.length)},()=>worker()));
+    setSuggestionsBusy(false,''); alert(`${verb}完成：成功 ${ok}，失败 ${fail}`);
+    suggestionsSelected.clear(); loadSuggestions(suggestionsState.page);
+}
+async function approveSuggestion(id){ try{ const res=await fetch(`${API_BASE}/api/admin/suggestions/${id}/approve?reviewer=admin`,{method:'POST'}); if(!res.ok)throw new Error('操作失败'); loadSuggestions(suggestionsState.page); }catch(err){alert('批准失败: '+err.message);} }
+async function rejectSuggestion(id){ try{ const res=await fetch(`${API_BASE}/api/admin/suggestions/${id}/reject?reviewer=admin`,{method:'POST'}); if(!res.ok)throw new Error('操作失败'); loadSuggestions(suggestionsState.page); }catch(err){alert('拒绝失败: '+err.message);} }
+
+/* ============ 人脸身份（客户端分页 + 合并/拆分） ============ */
+async function loadPersons(){
+    const list=document.getElementById('persons-list');
+    list.innerHTML='<div class="col-span-full text-center py-12 text-slate-500">加载中...</div>';
+    document.getElementById('persons-pagination').innerHTML='';
+    try{
+        const res=await fetch(`${API_BASE}/api/admin/persons`);
+        const data=await res.json();
+        personsState.items=data||[]; personsState.page=1; renderPersonsPage();
+    }catch(err){ list.innerHTML=`<div class="col-span-full text-center py-12 text-red-500">加载失败: ${err.message}</div>`; }
+}
+function renderPersonsPage(){
+    const {items,page,pageSize}=personsState;
+    const list=document.getElementById('persons-list'), pag=document.getElementById('persons-pagination');
+    if(!items.length){ setViewerItems([]); list.innerHTML='<div class="col-span-full text-center py-12 text-slate-500 bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700">暂无聚类身份数据</div>'; pag.innerHTML=''; return; }
+    const totalPages=Math.ceil(items.length/pageSize);
+    const start=(page-1)*pageSize;
+    const pageItems=items.slice(start,start+pageSize);
+    const vlist=[];
+    pageItems.forEach(p=>(p.faces||[]).slice(0, personMode==='split' && splitPersonId===p.person_id ? 999 : 8).forEach(f=>vlist.push({file_path:f.file_path,face_id:f.face_id,title:p.person_id,media_type:/\.(mp4|mov|avi|mkv|webm)$/i.test(f.file_path||'')?'video':'image',bbox:f.bbox})));
+    setViewerItems(vlist);
+    let vi=0;
+    list.innerHTML=pageItems.map(p=>{
+        const isMergeSel=mergeSelected.has(p.person_id);
+        const isSplitTarget=personMode==='split' && splitPersonId===p.person_id;
+        const cardBorder=isMergeSel?'border-primary ring-2 ring-primary/30':(isSplitTarget?'border-amber-400 ring-2 ring-amber-400/30':'border-slate-200 dark:border-slate-700');
+        const facesToShow=(p.faces||[]).slice(0, personMode==='split'&&isSplitTarget?999:8);
+        const facesHtml=facesToShow.map(face=>{
+            const isVid=/\.(mp4|mov|avi|mkv|webm)$/i.test(face.file_path||'');
+            const hasPath=face.file_path && face.file_path!=='undefined';
+            const url=hasPath?`${API_BASE}/api/preview?path=${encodeURIComponent(face.file_path)}`:'';
+            const cur=vi++;
+            const isFaceSel=splitSelected.has(face.face_id);
+            const clickHandler=personMode==='merge'?`onclick="toggleMergeSelect('${p.person_id}')"`:(personMode==='split'&&isSplitTarget?`onclick="toggleSplitFace('${face.face_id}')"`:'');
+            return `<div class="relative aspect-square bg-black rounded-lg overflow-hidden border-2 ${isFaceSel?'border-amber-400':'border-transparent'} group ${isVid?'':'cursor-pointer'}" ${personMode==='split'&&isSplitTarget?`data-split-face="${face.face_id}"`:''} ${(isVid||personMode==='merge')?'':`data-vi="${cur}"`} ${clickHandler} data-face-box="${cur}">
+                <div class="absolute inset-0 flex items-center justify-center text-slate-500 text-xs">无图</div>
+                ${isVid?`<video src="${url}" preload="metadata" class="relative w-full h-full object-cover"></video>`:`<img src="${url}" class="relative w-full h-full object-contain" onerror="this.remove()">`}
+                ${isFaceSel?'<div class="absolute top-0 right-0 bg-amber-400 text-black text-[10px] px-1 font-bold">✓</div>':''}
+                <div class="absolute bottom-0 left-0 right-0 bg-black/60 text-white text-[10px] p-1 truncate opacity-0 group-hover:opacity-100 transition-opacity">${face.face_id.substring(0,8)}</div>
+            </div>`;
+        }).join('');
+        const mergeCheck=personMode==='merge'?`<div class="absolute top-2 right-2 w-5 h-5 rounded border-2 flex items-center justify-center text-xs ${isMergeSel?'bg-primary border-primary text-white':'border-slate-300 dark:border-slate-600'}">${isMergeSel?'✓':''}</div>`:'';
+        return `<div class="relative bg-white dark:bg-slate-800 rounded-xl shadow-sm border ${cardBorder} p-6 hover:shadow-md transition-all ${personMode==='merge'?'cursor-pointer':''}" ${personMode==='merge'?`onclick="toggleMergeSelect('${p.person_id}')"`:''}>
+            ${mergeCheck}
+            <div class="flex items-center justify-between mb-4">
+                <h3 class="text-lg font-semibold text-slate-900 dark:text-white font-mono text-sm">${p.person_id}</h3>
+                <div class="flex items-center gap-2">
+                    <span class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-primary/10 text-primary">${p.face_count} 张</span>
+                    ${personMode==='normal'?`<button onclick="enterSplitMode('${p.person_id}')" class="text-xs text-slate-400 hover:text-amber-600 transition-colors" title="拆分此身份">✂ 拆分</button>`:''}
+                </div>
+            </div>
+            <div class="grid grid-cols-4 gap-2">${facesHtml}
+                ${(personMode!=='split'||!isSplitTarget)&&(p.faces||[]).length>8?`<div class="flex items-center justify-center bg-slate-50 dark:bg-slate-700 rounded-lg border border-slate-200 dark:border-slate-600 text-slate-500 dark:text-slate-400 text-sm">+${p.faces.length-8}</div>`:''}
+            </div>
+        </div>`;
+    }).join('');
+    pag.innerHTML=buildPager(page,totalPages,items.length,'persons');
+    if(personMode!=='merge'){ requestAnimationFrame(()=>{ vlist.forEach((f,idx)=>{ if(!f.bbox)return; const cont=list.querySelector(`[data-face-box="${idx}"]`); const img=cont?cont.querySelector('img'):null; if(cont&&img) drawFaceBoxes(img,cont,[{bbox:f.bbox}]); }); }); }
+}
+function personsGo(p){ const tp=Math.ceil(personsState.items.length/personsState.pageSize)||1; personsState.page=Math.min(Math.max(1,p),tp); renderPersonsPage(); }
+function personsJump(max){ let t=parseInt(document.getElementById('persons-jump').value); if(isNaN(t))t=1; personsGo(Math.min(Math.max(1,t),max)); }
+function toggleMergeMode(){ if(personMode==='merge'){ cancelMergeMode(); return; } personMode='merge'; mergeSelected.clear(); splitPersonId=null; splitSelected.clear(); document.getElementById('btn-merge-mode').classList.add('bg-primary','text-white'); document.getElementById('merge-toolbar').classList.remove('hidden'); document.getElementById('split-toolbar').classList.add('hidden'); updateMergeToolbar(); renderPersonsPage(); }
+function cancelMergeMode(){ personMode='normal'; mergeSelected.clear(); document.getElementById('btn-merge-mode').classList.remove('bg-primary','text-white'); document.getElementById('merge-toolbar').classList.add('hidden'); renderPersonsPage(); }
+function toggleMergeSelect(pid){ if(personMode!=='merge')return; if(mergeSelected.has(pid)) mergeSelected.delete(pid); else mergeSelected.add(pid); updateMergeToolbar(); renderPersonsPage(); }
+function updateMergeToolbar(){ const cnt=mergeSelected.size; document.getElementById('merge-count').textContent=`已选 ${cnt}`; const sel=document.getElementById('merge-target'); sel.innerHTML=[...mergeSelected].map(pid=>`<option value="${pid}">${pid}</option>`).join(''); sel.disabled=cnt<2; }
+async function executeMerge(){ if(mergeSelected.size<2){ alert('至少选择 2 个身份'); return; } const target=document.getElementById('merge-target').value; const sources=[...mergeSelected].filter(p=>p!==target); if(!target){ alert('请选择保留的目标身份'); return; } if(sources.length===0){ alert('合并来源为空，请检查选择'); return; } const payload={target,sources}; if(!confirm(`确认将 ${sources.length} 个身份合并到 ${target}？\n合并后不可自动撤销。`))return; try{ const res=await fetch(`${API_BASE}/api/admin/persons/merge`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}); const data=await res.json(); if(res.ok && data.status==='ok') alert(`✓ 合并成功：${data.merged_faces} 张人脸已归入 ${target}`); else alert('✗ 合并失败:\n'+JSON.stringify(data.detail||data,null,2)); }catch(e){ alert('请求失败: '+e.message); } cancelMergeMode(); loadPersons(); }
+function enterSplitMode(pid){ personMode='split'; splitPersonId=pid; splitSelected.clear(); mergeSelected.clear(); document.getElementById('split-toolbar').classList.remove('hidden'); document.getElementById('merge-toolbar').classList.add('hidden'); document.getElementById('btn-merge-mode').classList.remove('bg-primary','text-white'); updateSplitToolbar(); renderPersonsPage(); setTimeout(()=>{ document.getElementById('panel-persons').scrollIntoView({behavior:'smooth'}); },100); }
+function cancelSplitMode(){ personMode='normal'; splitPersonId=null; splitSelected.clear(); document.getElementById('split-toolbar').classList.add('hidden'); renderPersonsPage(); }
+function toggleSplitFace(fid){ if(personMode!=='split')return; if(splitSelected.has(fid)) splitSelected.delete(fid); else splitSelected.add(fid); updateSplitToolbar(); renderPersonsPage(); }
+function updateSplitToolbar(){ const info=document.getElementById('split-info'); if(splitPersonId && splitSelected.size>0){ info.textContent=`从 ${splitPersonId} 拆出 ${splitSelected.size} 张人脸`; } else { info.textContent=`点击人脸缩略图选择要拆出的（当前 ${splitSelected.size} 张）`; } }
+async function executeSplit(){ if(!splitPersonId || splitSelected.size===0){ alert('请先选择要拆出的人脸'); return; } if(!confirm(`确认将 ${splitSelected.size} 张人脸从 ${splitPersonId} 拆为新身份？`))return; try{ const res=await fetch(`${API_BASE}/api/admin/persons/split`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({person_id:splitPersonId,face_ids:[...splitSelected]})}); const data=await res.json(); if(res.ok && data.status==='ok') alert(`✓ 拆分成功：${data.moved_faces} 张人脸 → ${data.new_person_id}`); else alert('✗ 拆分失败:\n'+JSON.stringify(data.detail||data,null,2)); }catch(e){ alert('请求失败: '+e.message); } cancelSplitMode(); loadPersons(); }
+
+/* ============ 对账报告 ============ */
+async function loadReconcile(){
+    const c=document.getElementById('reconcile-report');
+    c.innerHTML='<div class="text-center py-12 text-slate-500">生成报告中...</div>';
+    try{ const res=await fetch(`${API_BASE}/api/admin/reconcile`); renderReconcileReport(await res.json()); }
+    catch(err){ c.innerHTML=`<div class="text-center py-12 text-red-500">生成失败: ${err.message}</div>`; }
+}
+function renderReconcileReport(data){
+    const c=document.getElementById('reconcile-report'), s=data.summary;
+    c.innerHTML=`<div class="grid grid-cols-1 md:grid-cols-3 gap-6">
+        <div class="bg-white dark:bg-slate-800 p-6 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700 text-center"><div class="text-3xl font-bold">${s.total_db_assets}</div><div class="text-sm text-slate-500 dark:text-slate-400 mt-1">DB 资产总数</div></div>
+        <div class="bg-white dark:bg-slate-800 p-6 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700 text-center"><div class="text-3xl font-bold">${s.total_fs_files}</div><div class="text-sm text-slate-500 dark:text-slate-400 mt-1">文件系统文件数</div></div>
+        <div class="bg-white dark:bg-slate-800 p-6 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700 text-center"><div class="text-3xl font-bold ${(s.db_missing_file_count>0||s.fs_orphan_count>0)?'text-red-600':'text-green-600'}">${s.db_missing_file_count+s.fs_orphan_count}</div><div class="text-sm text-slate-500 dark:text-slate-400 mt-1">差异总数</div></div>
+    </div>
+    ${s.db_missing_file_count>0?`<div class="bg-white dark:bg-slate-800 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700 overflow-hidden"><div class="px-6 py-4 border-b border-slate-200 dark:border-slate-700 bg-red-50 dark:bg-red-900/20"><h3 class="text-sm font-semibold text-red-800 dark:text-red-300">⚠️ DB-FS 缺失</h3></div><div class="overflow-x-auto"><table class="min-w-full divide-y divide-slate-200 dark:divide-slate-700"><tbody class="divide-y divide-slate-200 dark:divide-slate-700">${data.db_missing_file.slice(0,20).map(i=>`<tr><td class="px-6 py-3 text-sm font-mono text-slate-600 dark:text-slate-300">${i.asset_id.substring(0,8)}...</td><td class="px-6 py-3 text-sm text-slate-700 dark:text-slate-300 truncate max-w-md">${i.file_path}</td></tr>`).join('')}</tbody></table>${data.db_missing_file.length>20?`<div class="px-6 py-3 text-sm text-slate-500">... 还有 ${data.db_missing_file.length-20} 条</div>`:''}</div></div>`:''}
+    ${s.fs_orphan_count>0?`<div class="bg-white dark:bg-slate-800 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700 overflow-hidden"><div class="px-6 py-4 border-b border-slate-200 dark:border-slate-700 bg-yellow-50 dark:bg-yellow-900/20"><h3 class="text-sm font-semibold text-yellow-800 dark:text-yellow-300">⚠️ FS-DB 孤儿文件</h3></div><div class="p-6"><ul class="space-y-2">${data.fs_orphan.slice(0,20).map(f=>`<li class="text-sm font-mono bg-slate-50 dark:bg-slate-700 px-3 py-2 rounded break-all">${f}</li>`).join('')}</ul>${data.fs_orphan.length>20?`<div class="mt-4 text-sm text-slate-500">... 还有 ${data.fs_orphan.length-20} 个</div>`:''}</div></div>`:''}
+    ${s.db_missing_file_count===0&&s.fs_orphan_count===0?`<div class="bg-green-50 dark:bg-green-900/20 border border-green-200 dark:border-green-800 rounded-xl p-6 text-center"><div class="text-green-800 dark:text-green-300 font-semibold text-lg">🎉 完美同步！</div><div class="text-green-600 dark:text-green-400 text-sm mt-1">数据库与文件系统完全一致。</div></div>`:''}`;
+}
+
+/* ============ 图像查看器 ============ */
+let viewerItems=[], viewerIndex=0, vScale=1, vRot=0, vTx=0, vTy=0;
+let vDragging=false, vLastX=0, vLastY=0;
+function setViewerItems(arr){ viewerItems=arr||[]; }
+function viewerCurrent(){ return viewerItems[viewerIndex]; }
+function viewerUrl(it){ return (it.file_path && it.file_path!=='undefined') ? `${API_BASE}/api/preview?path=${encodeURIComponent(it.file_path)}` : ''; }
+function isVidItem(it){ return it.media_type==='video' || /\.(mp4|mov|avi|mkv|webm)$/i.test(it.file_path||''); }
+function openViewer(idx){
+    if(!viewerItems.length) return;
+    viewerIndex=idx;
+    document.getElementById('viewer-overlay').classList.remove('hidden');
+    document.body.style.overflow='hidden';
+    loadViewerItem();
+}
+function closeViewer(){
+    document.getElementById('viewer-overlay').classList.add('hidden');
+    document.body.style.overflow='';
+    const v=document.getElementById('viewer-video'); v.pause(); v.removeAttribute('src'); v.load();
+    if(document.fullscreenElement){ document.exitFullscreen().catch(()=>{}); }
+}
+function loadViewerItem(){
+    const it=viewerCurrent(); if(!it) return;
+    const img=document.getElementById('viewer-img'), vid=document.getElementById('viewer-video');
+    const url=viewerUrl(it), vidMode=isVidItem(it);
+    vScale=1; vRot=0; vTx=0; vTy=0;
+    if(vidMode){ img.classList.add('hidden'); vid.classList.remove('hidden'); vid.src=url; vid.play().catch(()=>{}); }
+    else { vid.classList.add('hidden'); vid.pause(); vid.removeAttribute('src'); img.classList.remove('hidden'); img.onload=()=>viewerFit(); img.src=url; }
+    applyViewerTransform();
+    document.getElementById('viewer-title').textContent = it.title||it.asset_id||it.face_id||'';
+    const info=[];
+    if(it.file_path) info.push(it.file_path.split(/[/\\]/).pop());
+    if(it.tags && it.tags.length) info.push(it.tags.join(', '));
+    if(it.score!==undefined && it.score!==null) info.push('score '+Number(it.score).toFixed(3));
+    if(it.timestamp!==undefined && it.timestamp!==null) info.push(Number(it.timestamp).toFixed(1)+'s');
+    info.push(`${viewerIndex+1} / ${viewerItems.length}`);
+    document.getElementById('viewer-info').textContent=info.join('  ·  ');
+    updateZoomLabel();
+}
+function applyViewerTransform(){ document.getElementById('viewer-img').style.transform=`translate(${vTx}px,${vTy}px) rotate(${vRot}deg) scale(${vScale})`; }
+function updateZoomLabel(){ document.getElementById('viewer-zoom-label').textContent=Math.round(vScale*100)+'%'; }
+function viewerPrev(){ if(viewerItems.length>1){ viewerIndex=(viewerIndex-1+viewerItems.length)%viewerItems.length; loadViewerItem(); } }
+function viewerNext(){ if(viewerItems.length>1){ viewerIndex=(viewerIndex+1)%viewerItems.length; loadViewerItem(); } }
+function viewerRotate(d){ vRot=(vRot+d)%360; applyViewerTransform(); }
+function viewerFit(){
+    const img=document.getElementById('viewer-img'), stage=document.getElementById('viewer-stage');
+    vRot=0;
+    vScale = img.naturalWidth ? Math.min((stage.clientWidth-40)/img.naturalWidth,(stage.clientHeight-40)/img.naturalHeight,1) : 1;
+    vTx=0; vTy=0; applyViewerTransform(); updateZoomLabel();
+}
+function viewerActual(){ vScale=1; vTx=0; vTy=0; applyViewerTransform(); updateZoomLabel(); }
+function viewerZoom(f,cx,cy){
+    const stage=document.getElementById('viewer-stage'), r=stage.getBoundingClientRect();
+    const mx=(cx!==undefined?cx:r.left+r.width/2)-(r.left+r.width/2);
+    const my=(cy!==undefined?cy:r.top+r.height/2)-(r.top+r.height/2);
+    const ns=Math.min(Math.max(vScale*f,0.05),20), real=ns/vScale;
+    vTx=mx-(mx-vTx)*real; vTy=my-(my-vTy)*real; vScale=ns;
+    applyViewerTransform(); updateZoomLabel();
+}
+function viewerFullscreen(){
+    const el=document.getElementById('viewer-overlay');
+    if(!document.fullscreenElement){ el.requestFullscreen && el.requestFullscreen(); }
+    else { document.exitFullscreen(); }
+}
+document.addEventListener('wheel', function(e){
+    if(document.getElementById('viewer-overlay').classList.contains('hidden')) return;
+    e.preventDefault(); viewerZoom(e.deltaY<0?1.15:1/1.15, e.clientX, e.clientY);
+},{passive:false});
+(function(){
+    const stage=document.getElementById('viewer-stage');
+    stage.addEventListener('mousedown',function(e){ if(e.target.closest('video'))return; vDragging=true; vLastX=e.clientX; vLastY=e.clientY; stage.classList.add('grabbing'); });
+    document.addEventListener('mousemove',function(e){ if(!vDragging)return; vTx+=e.clientX-vLastX; vTy+=e.clientY-vLastY; vLastX=e.clientX; vLastY=e.clientY; applyViewerTransform(); });
+    document.addEventListener('mouseup',function(){ if(vDragging){vDragging=false; document.getElementById('viewer-stage').classList.remove('grabbing');} });
+})();
+document.addEventListener('dblclick',function(e){
+    if(document.getElementById('viewer-overlay').classList.contains('hidden'))return;
+    if(e.target.closest('video'))return;
+    (Math.abs(vScale-1)<0.01)?viewerFit():viewerActual();
+});
+document.addEventListener('click',function(e){
+    const el=e.target.closest('[data-vi]'); if(!el)return;
+    if(e.target.closest('video'))return;
+    const idx=parseInt(el.dataset.vi); if(!isNaN(idx)) openViewer(idx);
+});
+
+/* ============ 人脸框绘制 ============ */
+function drawFaceBoxes(imgEl, container, faces){
+    const draw = () => {
+        container.querySelectorAll('.face-box').forEach(e => e.remove());
+        const natW = imgEl.naturalWidth, natH = imgEl.naturalHeight;
+        if(!natW || !faces || !faces.length) return;
+        const cw = container.clientWidth, ch = container.clientHeight;
+        const scale = Math.min(cw / natW, ch / natH);
+        const offX = (cw - natW * scale) / 2, offY = (ch - natH * scale) / 2;
+        faces.forEach(f => {
+            let b = f.bbox;
+            if(typeof b === 'string'){ try{ b = JSON.parse(b); }catch(e){ return; } }
+            if(!Array.isArray(b) || b.length < 4) return;
+            const [x1, y1, x2, y2] = b.map(Number);
+            const box = document.createElement('div');
+            box.className = 'face-box absolute border-2 border-green-400 rounded-sm pointer-events-none';
+            box.style.left = (offX + x1 * scale) + 'px';
+            box.style.top  = (offY + y1 * scale) + 'px';
+            box.style.width  = ((x2 - x1) * scale) + 'px';
+            box.style.height = ((y2 - y1) * scale) + 'px';
+            container.appendChild(box);
+        });
+    };
+    if(imgEl.complete && imgEl.naturalWidth) draw();
+    else imgEl.addEventListener('load', draw, {once: true});
+}
+
+/* ============ 视频片段跳播 ============ */
+function openSegmentPlayer(url, timestamp, title){
+    const v = document.getElementById('segment-player-video');
+    v.src = url + '#t=' + (timestamp || 0.1);
+    document.getElementById('segment-player-title').textContent = title || '';
+    document.getElementById('segment-player').classList.remove('hidden');
+    document.body.style.overflow = 'hidden';
+    v.play().catch(()=>{});
+}
+function closeSegmentPlayer(){
+    const v = document.getElementById('segment-player-video');
+    v.pause(); v.removeAttribute('src'); v.load();
+    document.getElementById('segment-player').classList.add('hidden');
+    document.body.style.overflow = '';
+}
+
+/* ============ 全局快捷键 ============ */
+document.addEventListener('keydown',function(e){
+    if(e.target.tagName==='INPUT'||e.target.tagName==='TEXTAREA'||e.target.tagName==='SELECT')return;
+    const viewerOpen = !document.getElementById('viewer-overlay').classList.contains('hidden');
+    if(viewerOpen){
+        if(e.key==='Escape') closeViewer();
+        else if(e.key==='ArrowLeft') viewerPrev();
+        else if(e.key==='ArrowRight') viewerNext();
+        else if(e.key==='+'||e.key==='=') viewerZoom(1.25);
+        else if(e.key==='-'||e.key==='_') viewerZoom(1/1.25);
+        else if(e.key==='r'||e.key==='R') viewerRotate(90);
+        else if(e.key==='l'||e.key==='L') viewerRotate(-90);
+        else if(e.key==='f'||e.key==='F') viewerFullscreen();
+        else if(e.key==='0') viewerFit();
+        else if(e.key==='1') viewerActual();
+    } else {
+        if(e.key==='Escape') closeSegmentPlayer();
+    }
+});
+
+initTheme();
+switchTab('search');
+</script>
+</body>
+</html>

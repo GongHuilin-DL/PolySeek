@@ -1,0 +1,47 @@
+version: '3.8'
+
+services:
+  # 检索节点 A
+  node-a:
+    build: .
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
+    environment:
+      - NODE_ID=node-A
+      - DB_PATH=/data/media.db
+      - LANCEDB_URI=/data/lancedb
+    volumes:
+      - ./data_node_a:/data
+      - ./models:/root/.cache/huggingface # 共享模型缓存
+    ports:
+      - "8001:8000"
+
+  # 检索节点 B
+  node-b:
+    build: .
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
+    environment:
+      - NODE_ID=node-B
+      - DB_PATH=/data/media.db
+      - LANCEDB_URI=/data/lancedb
+    volumes:
+      - ./data_node_b:/data
+      - ./models:/root/.cache/huggingface
+    ports:
+      - "8002:8000"
+
+  # 联邦网关 Broker
+  broker:
+    build: .
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
+    environment:
+      - NODE_ID=broker-gateway
+      - REMOTE_NODES=http://node-a:8000,http://node-b:8000
+      - DB_PATH=/data/broker.db
+      - LANCEDB_URI=/data/lancedb_broker
+    volumes:
+      - ./data_broker:/data
+    ports:
+      - "8000:8000"
+    depends_on:
+      - node-a
+      - node-b

@@ -1,0 +1,356 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>P1 检索质量标注 (WASD 极速版)</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  body { font-family: system-ui, -apple-system, sans-serif; }
+  ::-webkit-scrollbar{width:6px;height:6px}::-webkit-scrollbar-thumb{background:#cbd5e1;border-radius:4px}
+  .g0{outline:3px solid #94a3b8}.g1{outline:3px solid #f59e0b}.g2{outline:3px solid #3b82f6}.g3{outline:3px solid #22c55e}
+  .sel{box-shadow:0 0 0 4px #6366f1 !important; transform: scale(1.02); z-index: 10;}
+  kbd{background:#1e293b;color:#e2e8f0;border-radius:4px;padding:1px 6px;font-size:11px;font-family: monospace;}
+  .card { transition: all 0.1s ease-in-out; }
+  
+  /* Lightbox */
+  .vbtn { display:inline-flex; align-items:center; justify-content:center; width:34px; height:34px;
+          border-radius:8px; color:#fff; background:rgba(255,255,255,.08); font-size:16px; transition:background .15s; }
+  .vbtn:hover { background:rgba(255,255,255,.22); }
+  #viewer-stage { cursor:grab; }
+</style>
+</head>
+<body class="bg-slate-100 text-slate-800 h-screen flex flex-col overflow-hidden">
+
+<!-- 顶部导航与快捷键提示 -->
+<div class="bg-slate-800 text-slate-200 px-4 py-2 flex items-center justify-between text-xs shrink-0">
+  <div class="flex items-center gap-4">
+    <span class="font-bold text-base text-white">P1 检索质量标注</span>
+    <span id="overall-progress" class="text-slate-400"></span>
+  </div>
+  <div class="flex items-center gap-3">
+    <span>移动 <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd></span>
+    <span>翻页 <kbd>Q</kbd><kbd>E</kbd></span>
+    <span>打分 <kbd>0</kbd>-<kbd>3</kbd></span>
+    <span>撤销 <kbd>Z</kbd> 重做 <kbd>Y</kbd></span>
+    <span>大图 <kbd>Space</kbd> / 点击</span>
+  </div>
+</div>
+
+<div class="flex flex-1 overflow-hidden">
+  <!-- 左侧：查询列表 -->
+  <div class="w-64 bg-white border-r border-slate-200 flex flex-col shrink-0">
+    <div class="p-3 border-b border-slate-200 bg-slate-50">
+      <div class="h-2 bg-slate-200 rounded-full overflow-hidden">
+        <div id="overall-bar" class="h-full bg-indigo-500 transition-all" style="width:0%"></div>
+      </div>
+    </div>
+    <div id="query-list" class="flex-1 overflow-y-auto"></div>
+  </div>
+
+  <!-- 右侧：主工作区 -->
+  <div class="flex-1 flex flex-col overflow-hidden">
+    <!-- 查询信息 -->
+    <div id="query-info" class="p-3 bg-white border-b border-slate-200 shrink-0 flex items-center gap-4"></div>
+    
+    <!-- 候选图片网格 (3行5列) -->
+    <div id="cand-grid" class="flex-1 overflow-y-auto p-4 grid grid-cols-5 gap-3 content-start bg-slate-50"></div>
+    
+    <!-- 底部分页 -->
+    <div class="bg-white border-t border-slate-200 px-4 py-2 flex items-center justify-between shrink-0">
+      <div id="cand-progress" class="text-sm text-slate-500"></div>
+      <div class="flex items-center gap-2">
+        <button onclick="changePage(-1)" class="px-3 py-1 text-sm bg-slate-200 hover:bg-slate-300 rounded disabled:opacity-40" id="btn-prev">上一页 (Q)</button>
+        <span class="text-sm text-slate-600">第 <span id="cur-page-num">1</span> / <span id="total-pages">1</span> 页</span>
+        <button onclick="changePage(1)" class="px-3 py-1 text-sm bg-slate-200 hover:bg-slate-300 rounded disabled:opacity-40" id="btn-next">下一页 (E)</button>
+        <span class="mx-2 text-slate-400">|</span>
+        <span class="text-sm text-slate-600">跳至</span>
+        <input type="number" id="page-jump" min="1" class="w-16 px-2 py-1 border rounded text-center text-sm" onkeydown="if(event.key==='Enter') jumpPage()">
+        <button onclick="jumpPage()" class="px-3 py-1 text-sm bg-indigo-600 text-white rounded hover:bg-indigo-700">跳转 (Enter)</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Lightbox 图像查看器 -->
+<div id="viewer-overlay" class="fixed inset-0 z-50 hidden bg-black/95 select-none">
+  <div class="absolute top-0 left-0 right-0 z-20 flex items-center justify-between px-4 py-2 bg-gradient-to-b from-black/80 to-transparent text-white">
+    <div id="viewer-title" class="text-sm font-medium truncate pr-4"></div>
+    <div class="flex items-center gap-1">
+      <button onclick="closeViewer()" class="vbtn" title="关闭 (Esc)">✕</button>
+    </div>
+  </div>
+  <div id="viewer-stage" class="absolute inset-0 z-10 flex items-center justify-center overflow-hidden">
+    <img id="viewer-img" class="max-w-none max-h-none" draggable="false" alt="">
+  </div>
+</div>
+
+<script>
+const KIND_COLOR={text:'bg-blue-100 text-blue-700',image:'bg-purple-100 text-purple-700',mixed:'bg-pink-100 text-pink-700',tag:'bg-emerald-100 text-emerald-700',face:'bg-orange-100 text-orange-700',negative:'bg-red-100 text-red-700'};
+let POOL=[], QMAP={}, ASSETS={}, QRELS={};
+let curQIdx=0, curPage=0, curSel=0;
+const PAGE_SIZE = 15, COLS = 5;
+
+// 撤销/重做栈
+let undoStack = [], redoStack = [];
+
+function qkey(qid,gid){return qid+'||'+gid;}
+function getGrade(qid,gid){const r=QRELS[qkey(qid,gid)];return r?r.grade:null;}
+function setGrade(qid,gid,grade){ 
+    if(grade===null) delete QRELS[qkey(qid,gid)]; 
+    else QRELS[qkey(qid,gid)]={query_id:qid,group_id:gid,grade}; 
+}
+
+async function init(){
+  [POOL,QMAP,ASSETS]=await Promise.all([
+    fetch('/api/pool').then(r=>r.json()),
+    fetch('/api/queries').then(r=>r.json()).then(arr=>Object.fromEntries(arr.map(q=>[q.id,q]))),
+    fetch('/api/assets').then(r=>r.json()),
+  ]);
+  const qrels=await fetch('/api/qrels').then(r=>r.json());
+  qrels.forEach(r=>QRELS[qkey(r.query_id,r.group_id)]=r);
+  renderQueryList(); selectQuery(0); updateOverall();
+}
+
+function queryProgress(p){
+  const t=p.candidates.length;
+  const g=p.candidates.filter(c=>getGrade(p.id,c.group_id)!==null).length;
+  return {g,t};
+}
+
+function renderQueryList(){
+  const el=document.getElementById('query-list');
+  el.innerHTML=POOL.map((p,i)=>{
+    const {g,t}=queryProgress(p);
+    const q=QMAP[p.id]||{};
+    const done=g===t&&t>0;
+    return `<button onclick="selectQuery(${i})" data-qi="${i}"
+      class="w-full text-left px-3 py-2 border-b border-slate-100 hover:bg-slate-50 flex items-center gap-2 text-xs ${i===curQIdx?'bg-indigo-50 font-semibold':''}">
+      <span class="font-mono ${p.expect==='none'?'text-red-500':'text-slate-400'}">${p.id}</span>
+      <span class="px-1.5 py-0.5 rounded ${KIND_COLOR[q.kind]||'bg-slate-100 text-slate-600'}">${q.kind}</span>
+      <span class="ml-auto ${done?'text-green-600 font-bold':'text-slate-400'}">${g}/${t}</span>
+    </button>`;
+  }).join('');
+}
+
+function selectQuery(i){
+  curQIdx=i; curPage=0; curSel=0;
+  renderQueryList(); renderQueryInfo(); renderCands();
+}
+
+function queryImageUrl(q){
+  if(q.image_asset_id&&ASSETS[q.image_asset_id])return ASSETS[q.image_asset_id].file_path;
+  if(q.face_image_asset_id&&ASSETS[q.face_image_asset_id])return ASSETS[q.face_image_asset_id].file_path;
+  return null;
+}
+
+function renderQueryInfo(){
+  const p=POOL[curQIdx], q=QMAP[p.id]||{};
+  const img=queryImageUrl(q);
+  document.getElementById('query-info').innerHTML=`
+    <div class="flex items-center gap-4 flex-1">
+      ${img?`<img src="/api/preview?path=${encodeURIComponent(img)}" class="w-14 h-14 object-cover rounded border border-slate-200" onerror="this.remove()">`:''}
+      <div class="flex-1">
+        <div class="flex items-center gap-2">
+          <span class="font-mono text-sm text-slate-500">${p.id}</span>
+          <span class="text-xs px-1.5 py-0.5 rounded ${KIND_COLOR[q.kind]||'bg-slate-100'}">${q.kind}</span>
+          <span class="text-xs px-1.5 py-0.5 rounded ${p.split==='dev'?'bg-slate-200':'bg-indigo-100 text-indigo-700'}">${p.split}</span>
+          ${p.expect==='none'?'<span class="text-xs px-1.5 py-0.5 rounded bg-red-100 text-red-700">负例 (应全打0分)</span>':''}
+        </div>
+        <div class="mt-1 text-sm text-slate-700">${q.text||'<span class="text-slate-400">（纯图像/人脸查询）</span>'}</div>
+      </div>
+    </div>`;
+}
+
+function getVisCandidates(){ return POOL[curQIdx].candidates; }
+
+function renderCands(){
+  const p=POOL[curQIdx];
+  const allCands = getVisCandidates();
+  const totalPages = Math.ceil(allCands.length / PAGE_SIZE) || 1;
+  if(curPage >= totalPages) curPage = totalPages - 1;
+  if(curPage < 0) curPage = 0;
+
+  const start = curPage * PAGE_SIZE;
+  const pageItems = allCands.slice(start, start + PAGE_SIZE);
+  
+  if(curSel >= pageItems.length) curSel = Math.max(0, pageItems.length - 1);
+
+  const grid = document.getElementById('cand-grid');
+  if(!pageItems.length){
+    grid.innerHTML='<div class="col-span-5 text-center text-slate-400 py-12">无可标注候选</div>';
+  } else {
+    grid.innerHTML = pageItems.map((c, vi) => {
+      const g = getGrade(p.id, c.group_id);
+      const url = c.file_path ? `/api/preview?path=${encodeURIComponent(c.file_path)}` : '';
+      const isSel = vi === curSel;
+      return `<div data-vi="${vi}" onclick="clickCand(${vi})" ondblclick="openViewer(${vi})"
+        class="card relative bg-white rounded-lg border border-slate-200 overflow-hidden cursor-pointer aspect-square ${g!==null?'g'+g:''} ${isSel?'sel':''}">
+        <div class="w-full h-full bg-slate-100 relative">
+          ${url?`<img src="${url}" class="w-full h-full object-cover" onerror="this.remove()">`:'<div class="flex items-center justify-center h-full text-slate-300 text-xs">无预览</div>'}
+          <span class="absolute top-1 left-1 bg-black/60 text-white text-[10px] px-1 rounded">#${c.best_rank}</span>
+        </div>
+        <div class="p-1.5 bg-white flex gap-1">
+          ${[0,1,2,3].map(v=>`<button onclick="event.stopPropagation();gradeCand(${v})" class="flex-1 py-0.5 text-[10px] rounded ${g===v?'bg-indigo-600 text-white':'bg-slate-100 hover:bg-slate-200 text-slate-600'}">${v}</button>`).join('')}
+        </div>
+      </div>`;
+    }).join('');
+  }
+
+  // 更新分页 UI
+  document.getElementById('cur-page-num').textContent = curPage + 1;
+  document.getElementById('total-pages').textContent = totalPages;
+  document.getElementById('btn-prev').disabled = curPage <= 0;
+  document.getElementById('btn-next').disabled = curPage >= totalPages - 1;
+  
+  const {g,t} = queryProgress(p);
+  document.getElementById('cand-progress').textContent = `本查询 ${g}/${t} · 当前页 ${pageItems.length} 张`;
+  
+  // 确保选中框在可视区域
+  const selEl = document.querySelector(`[data-vi="${curSel}"]`);
+  if(selEl) selEl.scrollIntoView({block:'nearest'});
+}
+
+function clickCand(vi){ curSel = vi; renderCands(); }
+
+function changePage(delta){
+  const allCands = getVisCandidates();
+  const totalPages = Math.ceil(allCands.length / PAGE_SIZE) || 1;
+  curPage = Math.max(0, Math.min(totalPages - 1, curPage + delta));
+  curSel = 0;
+  renderCands();
+}
+
+function jumpPage(){
+  const input = document.getElementById('page-jump');
+  let p = parseInt(input.value);
+  if(isNaN(p)) return;
+  const allCands = getVisCandidates();
+  const totalPages = Math.ceil(allCands.length / PAGE_SIZE) || 1;
+  curPage = Math.max(0, Math.min(totalPages - 1, p - 1));
+  curSel = 0;
+  input.value = '';
+  renderCands();
+}
+
+function moveSel(dx, dy){
+  const pageItems = getVisCandidates().slice(curPage * PAGE_SIZE, (curPage + 1) * PAGE_SIZE);
+  if(!pageItems.length) return;
+  let row = Math.floor(curSel / COLS);
+  let col = curSel % COLS;
+  col += dx; row += dy;
+  
+  // 边界处理：如果向右超出，且不是最后一行，换行；如果到底了，停止
+  if(col >= COLS) { col = 0; row++; }
+  if(col < 0) { col = COLS - 1; row--; }
+  
+  let newIdx = row * COLS + col;
+  if(newIdx < 0) newIdx = 0;
+  if(newIdx >= pageItems.length) newIdx = pageItems.length - 1;
+  
+  curSel = newIdx;
+  renderCands();
+}
+
+async function gradeCand(grade){
+  const pageItems = getVisCandidates().slice(curPage * PAGE_SIZE, (curPage + 1) * PAGE_SIZE);
+  if(!pageItems[curSel]) return;
+  const c = pageItems[curSel];
+  const p = POOL[curQIdx];
+  
+  const oldGrade = getGrade(p.id, c.group_id);
+  if(oldGrade === grade) { moveSel(1, 0); return; }
+
+  // 乐观更新
+  setGrade(p.id, c.group_id, grade);
+  undoStack.push({qid: p.id, gid: c.group_id, oldGrade, newGrade: grade});
+  redoStack = []; // 新操作清空重做栈
+
+  fetch('/api/grade',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({query_id:p.id,group_id:c.group_id,grade})});
+
+  updateOverall(); renderQueryList();
+  moveSel(1, 0); // 自动向右
+}
+
+async function undo(){
+  if(!undoStack.length) return;
+  const act = undoStack.pop();
+  setGrade(act.qid, act.gid, act.oldGrade);
+  redoStack.push(act);
+  fetch('/api/grade',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({query_id:act.qid,group_id:act.gid,grade:act.oldGrade})});
+  updateOverall(); renderQueryList(); renderCands();
+}
+
+async function redo(){
+  if(!redoStack.length) return;
+  const act = redoStack.pop();
+  setGrade(act.qid, act.gid, act.newGrade);
+  undoStack.push(act);
+  fetch('/api/grade',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({query_id:act.qid,group_id:act.gid,grade:act.newGrade})});
+  updateOverall(); renderQueryList(); renderCands();
+}
+
+function updateOverall(){
+  let g=0,t=0; POOL.forEach(p=>{const r=queryProgress(p);g+=r.g;t+=r.t;});
+  document.getElementById('overall-progress').textContent=`总进度 ${g}/${t}`;
+  document.getElementById('overall-bar').style.width=(t?Math.round(g/t*100):0)+'%';
+}
+
+// Lightbox
+let vScale=1, vTx=0, vTy=0, vDragging=false, vLastX=0, vLastY=0;
+function openViewer(vi){
+  const pageItems = getVisCandidates().slice(curPage * PAGE_SIZE, (curPage + 1) * PAGE_SIZE);
+  const c = pageItems[vi]; if(!c) return;
+  document.getElementById('viewer-overlay').classList.remove('hidden');
+  const img = document.getElementById('viewer-img');
+  img.src = c.file_path ? `/api/preview?path=${encodeURIComponent(c.file_path)}` : '';
+  img.onload = () => {
+     vScale = Math.min(window.innerWidth/img.naturalWidth, window.innerHeight/img.naturalHeight, 1);
+     vTx=0; vTy=0; applyViewerTransform();
+  };
+  document.getElementById('viewer-title').textContent = c.title || c.group_id;
+}
+function closeViewer(){ document.getElementById('viewer-overlay').classList.add('hidden'); }
+function applyViewerTransform(){ document.getElementById('viewer-img').style.transform=`translate(${vTx}px,${vTy}px) scale(${vScale})`; }
+
+document.addEventListener('wheel', function(e){
+  if(document.getElementById('viewer-overlay').classList.contains('hidden')) return;
+  e.preventDefault(); 
+  const f = e.deltaY<0?1.15:1/1.15;
+  vScale = Math.min(Math.max(vScale*f, 0.1), 10);
+  applyViewerTransform();
+},{passive:false});
+
+document.addEventListener('keydown', function(e){
+  // 如果焦点在输入框，不拦截（除了 Enter）
+  if(e.target.tagName==='INPUT'){
+      if(e.key==='Enter' && e.target.id==='page-jump') jumpPage();
+      return;
+  }
+  
+  const viewerOpen = !document.getElementById('viewer-overlay').classList.contains('hidden');
+  if(viewerOpen){
+      if(e.key==='Escape') closeViewer();
+      return;
+  }
+
+  const key = e.key.toLowerCase();
+  if(key==='w' || e.key==='ArrowUp') moveSel(0, -1);
+  else if(key==='s' || e.key==='ArrowDown') moveSel(0, 1);
+  else if(key==='a' || e.key==='ArrowLeft') moveSel(-1, 0);
+  else if(key==='d' || e.key==='ArrowRight') moveSel(1, 0);
+  else if(key==='q') changePage(-1);
+  else if(key==='e') changePage(1);
+  else if(['0','1','2','3'].includes(e.key)) gradeCand(parseInt(e.key));
+  else if(key==='z') undo();
+  else if(key==='y') redo();
+  else if(key===' ') { e.preventDefault(); openViewer(curSel); }
+});
+
+init();
+</script>
+</body>
+</html>

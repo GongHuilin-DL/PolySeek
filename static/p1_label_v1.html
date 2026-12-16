@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>P1 相关性标注</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  ::-webkit-scrollbar{width:8px;height:8px}::-webkit-scrollbar-thumb{background:#cbd5e1;border-radius:4px}
+  .g0{outline:3px solid #94a3b8}.g1{outline:3px solid #f59e0b}.g2{outline:3px solid #3b82f6}.g3{outline:3px solid #22c55e}
+  .sel{box-shadow:0 0 0 3px #6366f1}
+  kbd{background:#1e293b;color:#e2e8f0;border-radius:4px;padding:1px 6px;font-size:11px}
+
+  /* Lightbox 样式 */
+  .vbtn { display:inline-flex; align-items:center; justify-content:center; width:34px; height:34px;
+          border-radius:8px; color:#fff; background:rgba(255,255,255,.08); font-size:16px; transition:background .15s; }
+  .vbtn:hover { background:rgba(255,255,255,.22); }
+  #viewer-stage { cursor:grab; }
+  #viewer-stage.grabbing { cursor:grabbing; }
+</style>
+</head>
+<body class="bg-slate-100 text-slate-800 font-sans">
+<div class="flex h-screen">
+  <!-- 侧栏：查询列表 -->
+  <div class="w-72 bg-white border-r border-slate-200 flex flex-col">
+    <div class="p-4 border-b border-slate-200">
+      <h1 class="font-bold text-lg">P1 相关性标注</h1>
+      <p id="overall-progress" class="text-xs text-slate-500 mt-1"></p>
+      <div class="mt-2 h-2 bg-slate-200 rounded"><div id="overall-bar" class="h-2 bg-indigo-500 rounded transition-all" style="width:0%"></div></div>
+    </div>
+    <div id="query-list" class="flex-1 overflow-y-auto"></div>
+  </div>
+  <!-- 主区 -->
+  <div class="flex-1 flex flex-col">
+    <div id="query-info" class="p-4 bg-white border-b border-slate-200"></div>
+    <div class="px-4 py-2 flex items-center gap-2 text-sm bg-slate-50 border-b border-slate-200">
+      <button onclick="gradeRemaining(0)" class="px-2 py-1 bg-slate-600 text-white rounded text-xs hover:bg-slate-700">剩余全部标 0</button>
+      <label class="flex items-center gap-1 text-xs"><input type="checkbox" id="ungraded-only" onchange="toggleUngraded(this.checked)"> 只看未标注</label>
+      <span id="cand-progress" class="ml-auto text-xs text-slate-500"></span>
+    </div>
+    <div id="cand-grid" class="flex-1 overflow-y-auto p-4 grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-4 content-start"></div>
+    <!-- 分页控件 -->
+    <div id="cand-pagination" class="px-4 py-3 bg-white border-t border-slate-200 flex items-center justify-between text-sm"></div>
+    
+    <div class="px-4 py-2 bg-slate-800 text-slate-300 text-xs flex flex-wrap gap-x-4 gap-y-1">
+      <span><kbd>0-3</kbd> 评分 (大图模式下同样有效)</span><span><kbd>←/→</kbd> 切换候选/大图</span><span><kbd>↑/↓</kbd> 切换查询</span>
+      <span><kbd>U</kbd> 只看未标</span><span><kbd>Z</kbd> 剩余标0</span>
+      <span class="ml-auto">0=无关 1=弱相关 2=相关 3=高度相关</span>
+    </div>
+  </div>
+</div>
+
+<!-- Lightbox 图像查看器 -->
+<div id="viewer-overlay" class="fixed inset-0 z-50 hidden bg-black/95 select-none">
+  <div class="absolute top-0 left-0 right-0 z-20 flex items-center justify-between px-4 py-2 bg-gradient-to-b from-black/80 to-transparent text-white">
+    <div id="viewer-title" class="text-sm font-medium truncate pr-4"></div>
+    <div class="flex items-center gap-1">
+      <button onclick="viewerRotate(-90)" class="vbtn" title="逆时针 (L)">⟲</button>
+      <button onclick="viewerRotate(90)"  class="vbtn" title="顺时针 (R)">⟳</button>
+      <button onclick="viewerZoom(1/1.25)" class="vbtn" title="缩小 (-)">−</button>
+      <span id="viewer-zoom-label" class="text-xs w-12 text-center text-white/80">100%</span>
+      <button onclick="viewerZoom(1.25)" class="vbtn" title="放大 (+)">＋</button>
+      <button onclick="viewerFit()" class="vbtn" title="适应 (0)">⤢</button>
+      <button onclick="viewerActual()" class="vbtn" title="1:1 (1)">1:1</button>
+      <button onclick="viewerFullscreen()" class="vbtn" title="全屏 (F)">⛶</button>
+      <button onclick="closeViewer()" class="vbtn" title="关闭 (Esc)">✕</button>
+    </div>
+  </div>
+  <button onclick="viewerPrev()" class="absolute left-3 top-1/2 -translate-y-1/2 z-20 w-11 h-11 rounded-full bg-black/50 hover:bg-black/80 text-white text-2xl flex items-center justify-center" title="上一张 (←)">‹</button>
+  <button onclick="viewerNext()" class="absolute right-3 top-1/2 -translate-y-1/2 z-20 w-11 h-11 rounded-full bg-black/50 hover:bg-black/80 text-white text-2xl flex items-center justify-center" title="下一张 (→)">›</button>
+  <div id="viewer-stage" class="absolute inset-0 z-10 flex items-center justify-center overflow-hidden pt-12 pb-10">
+    <img id="viewer-img" class="max-w-none max-h-none" draggable="false" alt="">
+    <video id="viewer-video" class="hidden max-w-full max-h-full" controls></video>
+  </div>
+  <div id="viewer-info" class="absolute bottom-0 left-0 right-0 z-20 px-4 py-2 bg-gradient-to-t from-black/80 to-transparent text-white/80 text-xs truncate"></div>
+</div>
+
+<script>
+const KIND_LABEL={text:'文本',image:'图像',mixed:'混合',tag:'标签',face:'人脸',negative:'负例'};
+const KIND_COLOR={text:'bg-blue-100 text-blue-700',image:'bg-purple-100 text-purple-700',mixed:'bg-pink-100 text-pink-700',tag:'bg-emerald-100 text-emerald-700',face:'bg-orange-100 text-orange-700',negative:'bg-red-100 text-red-700'};
+let POOL=[],QMAP={},ASSETS={},QRELS={};
+let curQ=0, curC=0, ungradedOnly=false;
+let candPage=0, candPageSize=20;
+
+// Lightbox 状态
+let viewerItems=[], viewerIndex=0, vScale=1, vRot=0, vTx=0, vTy=0;
+let vDragging=false, vLastX=0, vLastY=0;
+
+function qkey(qid,gid){return qid+'||'+gid;}
+function getGrade(qid,gid){const r=QRELS[qkey(qid,gid)];return r?r.grade:null;}
+
+async function init(){
+  [POOL,QMAP,ASSETS]=await Promise.all([
+    fetch('/api/pool').then(r=>r.json()),
+    fetch('/api/queries').then(r=>r.json()).then(arr=>Object.fromEntries(arr.map(q=>[q.id,q]))),
+    fetch('/api/assets').then(r=>r.json()),
+  ]);
+  const qrels=await fetch('/api/qrels').then(r=>r.json());
+  qrels.forEach(r=>QRELS[qkey(r.query_id,r.group_id)]=r);
+  renderQueryList();selectQuery(0);updateOverall();
+}
+
+function queryProgress(p){
+  const t=p.candidates.length;
+  const g=p.candidates.filter(c=>getGrade(p.id,c.group_id)!==null).length;
+  return {g,t};
+}
+
+function renderQueryList(){
+  const el=document.getElementById('query-list');
+  el.innerHTML=POOL.map((p,i)=>{
+    const {g,t}=queryProgress(p);
+    const q=QMAP[p.id]||{};
+    const done=g===t&&t>0;
+    return `<button onclick="selectQuery(${i})" data-qi="${i}"
+      class="w-full text-left px-3 py-2 border-b border-slate-100 hover:bg-slate-50 flex items-center gap-2 ${i===curQ?'bg-indigo-50':''}">
+      <span class="text-xs font-mono ${p.expect==='none'?'text-red-500':'text-slate-400'}">${p.id}</span>
+      <span class="text-xs px-1.5 py-0.5 rounded ${KIND_COLOR[q.kind]||'bg-slate-100 text-slate-600'}">${KIND_LABEL[q.kind]||q.kind}</span>
+      <span class="ml-auto text-xs ${done?'text-green-600 font-semibold':'text-slate-400'}">${g}/${t}</span>
+    </button>`;
+  }).join('');
+}
+
+function selectQuery(i){
+  curQ=i; curC=0; candPage=0; // 切换查询时重置分页
+  renderQueryList();renderQueryInfo();renderCands();
+  const el=document.querySelector(`[data-qi="${i}"]`);if(el)el.scrollIntoView({block:'nearest'});
+}
+
+function queryImageUrl(q){
+  if(q.image)return q.image;
+  if(q.image_asset_id&&ASSETS[q.image_asset_id])return ASSETS[q.image_asset_id].file_path;
+  if(q.face_image)return q.face_image;
+  if(q.face_image_asset_id&&ASSETS[q.face_image_asset_id])return ASSETS[q.face_image_asset_id].file_path;
+  return null;
+}
+
+function renderQueryInfo(){
+  const p=POOL[curQ],q=QMAP[p.id]||{};
+  const img=queryImageUrl(q);
+  const isNeg=p.expect==='none';
+  let desc='';
+  if(q.text)desc+=`<span class="font-medium">「${q.text}」</span> `;
+  if(q.filters)desc+=`<span class="text-xs text-slate-500">过滤:${JSON.stringify(q.filters)}</span> `;
+  document.getElementById('query-info').innerHTML=`
+    <div class="flex items-center gap-4">
+      ${img?`<img src="/api/preview?path=${encodeURIComponent(img)}" class="w-16 h-16 object-cover rounded border border-slate-200" onerror="this.remove()">`:''}
+      <div class="flex-1">
+        <div class="flex items-center gap-2">
+          <span class="font-mono text-sm text-slate-500">${p.id}</span>
+          <span class="text-xs px-1.5 py-0.5 rounded ${KIND_COLOR[q.kind]||'bg-slate-100'}">${KIND_LABEL[q.kind]||q.kind}</span>
+          <span class="text-xs px-1.5 py-0.5 rounded ${p.split==='dev'?'bg-slate-200 text-slate-700':'bg-indigo-100 text-indigo-700'}">${p.split}</span>
+          ${isNeg?'<span class="text-xs px-1.5 py-0.5 rounded bg-red-100 text-red-700">负例：应无相关结果</span>':''}
+        </div>
+        <div class="mt-1 text-sm">${desc||'<span class="text-slate-400">（无文本，纯图像/人脸查询）</span>'}</div>
+      </div>
+    </div>`;
+}
+
+function getVisCandidates(){
+  const c=POOL[curQ].candidates;
+  if(!ungradedOnly) return c.map((x,i)=>({x, globalVi:i}));
+  return c.map((x,i)=>({x, globalVi:i})).filter(o=>getGrade(POOL[curQ].id,o.x.group_id)===null);
+}
+
+function renderCands(){
+  const p=POOL[curQ];
+  const vis=getVisCandidates();
+  const grid=document.getElementById('cand-grid');
+  const pag=document.getElementById('cand-pagination');
+  
+  if(!vis.length){
+    grid.innerHTML='<div class="col-span-full text-center text-slate-400 py-12">无可标注候选</div>';
+    pag.innerHTML='';
+    updateCandProgress();
+    return;
+  }
+
+  // 分页计算
+  const totalPages=Math.ceil(vis.length/candPageSize);
+  if(candPage>=totalPages) candPage=totalPages-1;
+  if(candPage<0) candPage=0;
+  const start=candPage*candPageSize;
+  const pageItems=vis.slice(start, start+candPageSize);
+  
+  // 准备 Lightbox 数据（当前页的候选）
+  viewerItems=pageItems;
+  if(curC>=pageItems.length) curC=pageItems.length-1;
+  if(curC<0) curC=0;
+
+  grid.innerHTML=pageItems.map((o,vi)=>{
+    const c=o.x, g=getGrade(p.id,c.group_id);
+    const url=(c.file_path&&c.file_path!=='undefined')?`/api/preview?path=${encodeURIComponent(c.file_path)}`:'';
+    const isVid=c.media_type==='video';
+    const freq=Object.keys(c.pooled_by||{}).length;
+    return `<div data-vi="${vi}" onclick="openViewer(${vi})"
+      class="relative bg-white rounded-lg border border-slate-200 overflow-hidden cursor-pointer aspect-square ${g!==null?'g'+g:''} ${vi===curC?'sel':''}">
+      <div class="w-full h-full bg-slate-100 relative">
+        ${url?(isVid?`<video src="${url}" preload="metadata" class="w-full h-full object-cover"></video>`
+                     :`<img src="${url}" class="w-full h-full object-cover" onerror="this.remove()">`)
+             :'<div class="flex items-center justify-center h-full text-slate-300 text-xs">无预览</div>'}
+        <span class="absolute top-1 left-1 bg-black/60 text-white text-[10px] px-1 rounded">#${c.best_rank}</span>
+        <span class="absolute top-1 right-1 bg-black/60 text-white text-[10px] px-1 rounded">${freq}cfg</span>
+      </div>
+      <div class="p-2 bg-white">
+        <div class="text-xs truncate" title="${c.title||''}">${c.title||c.group_id.substring(0,10)}</div>
+        <div class="mt-1 flex gap-1">${[0,1,2,3].map(v=>
+          `<button onclick="event.stopPropagation();gradeCand(${o.globalVi},${v})" class="flex-1 py-0.5 text-[11px] rounded ${g===v?'bg-indigo-600 text-white':'bg-slate-100 hover:bg-slate-200 text-slate-600'}">${v}</button>`).join('')}
+        </div>
+      </div>
+    </div>`;
+  }).join('');
+
+  // 渲染分页
+  pag.innerHTML=`
+    <div class="text-slate-600">第 ${candPage+1} / ${totalPages} 页 (共 ${vis.length} 个)</div>
+    <div class="flex items-center gap-2">
+      <button onclick="candGo(${candPage-1})" ${candPage<=0?'disabled':''} class="px-3 py-1 border rounded disabled:opacity-40">上一页</button>
+      <button onclick="candGo(${candPage+1})" ${candPage>=totalPages-1?'disabled':''} class="px-3 py-1 border rounded disabled:opacity-40">下一页</button>
+      <span class="text-slate-500 ml-2">跳至</span>
+      <input type="number" id="cand-jump" min="1" max="${totalPages}" value="${candPage+1}" class="w-14 px-2 py-1 border rounded text-center">
+      <button onclick="candJump(${totalPages})" class="px-3 py-1 bg-indigo-600 text-white rounded">跳转</button>
+    </div>`;
+    
+  updateCandProgress();
+  const sel=document.querySelector(`[data-vi="${curC}"]`);if(sel)sel.scrollIntoView({block:'nearest'});
+}
+
+function candGo(p){ candPage=p; curC=0; renderCands(); }
+function candJump(max){ let t=parseInt(document.getElementById('cand-jump').value); if(isNaN(t))t=1; candGo(Math.min(Math.max(1,t),max)-1); }
+
+function updateCandProgress(){
+  const p=POOL[curQ],{g,t}=queryProgress(p);
+  document.getElementById('cand-progress').textContent=`本查询 ${g}/${t} · 当前页 ${viewerItems.length}`;
+}
+function updateOverall(){
+  let g=0,t=0;POOL.forEach(p=>{const r=queryProgress(p);g+=r.g;t+=r.t;});
+  document.getElementById('overall-progress').textContent=`总进度 ${g}/${t}`;
+  document.getElementById('overall-bar').style.width=(t?Math.round(g/t*100):0)+'%';
+}
+
+async function gradeCand(globalVi, grade){
+  const vis=getVisCandidates();
+  const c=vis[globalVi].x, p=POOL[curQ];
+  const res=await fetch('/api/grade',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({query_id:p.id,group_id:c.group_id,grade})});
+  if(!res.ok){alert('保存失败');return;}
+  QRELS[qkey(p.id,c.group_id)]={query_id:p.id,group_id:c.group_id,grade};
+  updateOverall();renderQueryList();
+  
+  // 如果在 Lightbox 中，更新 Lightbox 状态
+  if(!document.getElementById('viewer-overlay').classList.contains('hidden')){
+     loadViewerItem(); // 刷新边框颜色
+  }
+  renderCands();
+}
+
+async function gradeRemaining(grade){
+  const p=POOL[curQ];
+  const rest=p.candidates.filter(c=>getGrade(p.id,c.group_id)===null);
+  if(!rest.length)return;
+  if(!confirm(`将本查询剩余 ${rest.length} 个候选全部标为 ${grade}？`))return;
+  for(const c of rest){
+    await fetch('/api/grade',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({query_id:p.id,group_id:c.group_id,grade})});
+    QRELS[qkey(p.id,c.group_id)]={query_id:p.id,group_id:c.group_id,grade};
+  }
+  updateOverall();renderQueryList();renderCands();
+}
+
+function toggleUngraded(v){ungradedOnly=v;curC=0;candPage=0;renderCands();}
+
+/* ============ Lightbox 逻辑 ============ */
+function isVidItem(c){ return c.media_type==='video' || /\.(mp4|mov|avi|mkv|webm)$/i.test(c.file_path||''); }
+function viewerUrl(c){ return (c.file_path && c.file_path!=='undefined') ? `/api/preview?path=${encodeURIComponent(c.file_path)}` : ''; }
+
+function openViewer(vi){
+  if(!viewerItems.length) return;
+  viewerIndex=vi;
+  document.getElementById('viewer-overlay').classList.remove('hidden');
+  document.body.style.overflow='hidden';
+  loadViewerItem();
+}
+function closeViewer(){
+  document.getElementById('viewer-overlay').classList.add('hidden');
+  document.body.style.overflow='';
+  const v=document.getElementById('viewer-video'); v.pause(); v.removeAttribute('src'); v.load();
+  if(document.fullscreenElement){ document.exitFullscreen().catch(()=>{}); }
+}
+function loadViewerItem(){
+  const item=viewerItems[viewerIndex];
+  if(!item) return;
+  const c=item.x, p=POOL[curQ];
+  const img=document.getElementById('viewer-img'), vid=document.getElementById('viewer-video');
+  const url=viewerUrl(c), vidMode=isVidItem(c);
+  vScale=1; vRot=0; vTx=0; vTy=0;
+  if(vidMode){ img.classList.add('hidden'); vid.classList.remove('hidden'); vid.src=url; vid.play().catch(()=>{}); }
+  else { vid.classList.add('hidden'); vid.pause(); vid.removeAttribute('src'); img.classList.remove('hidden'); img.onload=()=>viewerFit(); img.src=url; }
+  applyViewerTransform();
+  
+  // 标题与打分状态
+  const g=getGrade(p.id, c.group_id);
+  const overlay=document.getElementById('viewer-overlay');
+  overlay.className=`fixed inset-0 z-50 select-none ${g!==null?'g'+g:''} ${!document.body.style.overflow?'hidden':''}`;
+  
+  document.getElementById('viewer-title').textContent = `${c.title||c.group_id.substring(0,10)} ${g!==null?'[已标 '+g+']':'[未标]'}`;
+  const info=[];
+  if(c.file_path) info.push(c.file_path.split(/[/\\]/).pop());
+  info.push(`${viewerIndex+1} / ${viewerItems.length}`);
+  document.getElementById('viewer-info').textContent=info.join('  ·  ');
+  updateZoomLabel();
+}
+function applyViewerTransform(){ document.getElementById('viewer-img').style.transform=`translate(${vTx}px,${vTy}px) rotate(${vRot}deg) scale(${vScale})`; }
+function updateZoomLabel(){ document.getElementById('viewer-zoom-label').textContent=Math.round(vScale*100)+'%'; }
+function viewerPrev(){ if(viewerItems.length>1){ viewerIndex=(viewerIndex-1+viewerItems.length)%viewerItems.length; loadViewerItem(); } }
+function viewerNext(){ if(viewerItems.length>1){ viewerIndex=(viewerIndex+1)%viewerItems.length; loadViewerItem(); } }
+function viewerRotate(d){ vRot=(vRot+d)%360; applyViewerTransform(); }
+function viewerFit(){
+  const img=document.getElementById('viewer-img'), stage=document.getElementById('viewer-stage');
+  vRot=0;
+  vScale = img.naturalWidth ? Math.min((stage.clientWidth-40)/img.naturalWidth,(stage.clientHeight-40)/img.naturalHeight,1) : 1;
+  vTx=0; vTy=0; applyViewerTransform(); updateZoomLabel();
+}
+function viewerActual(){ vScale=1; vTx=0; vTy=0; applyViewerTransform(); updateZoomLabel(); }
+function viewerZoom(f,cx,cy){
+  const stage=document.getElementById('viewer-stage'), r=stage.getBoundingClientRect();
+  const mx=(cx!==undefined?cx:r.left+r.width/2)-(r.left+r.width/2);
+  const my=(cy!==undefined?cy:r.top+r.height/2)-(r.top+r.height/2);
+  const ns=Math.min(Math.max(vScale*f,0.05),20), real=ns/vScale;
+  vTx=mx-(mx-vTx)*real; vTy=my-(my-vTy)*real; vScale=ns;
+  applyViewerTransform(); updateZoomLabel();
+}
+function viewerFullscreen(){
+  const el=document.getElementById('viewer-overlay');
+  if(!document.fullscreenElement){ el.requestFullscreen && el.requestFullscreen(); }
+  else { document.exitFullscreen(); }
+}
+
+// 滚轮与拖拽
+document.addEventListener('wheel', function(e){
+  if(document.getElementById('viewer-overlay').classList.contains('hidden')) return;
+  e.preventDefault(); viewerZoom(e.deltaY<0?1.15:1/1.15, e.clientX, e.clientY);
+},{passive:false});
+(function(){
+  const stage=document.getElementById('viewer-stage');
+  stage.addEventListener('mousedown',function(e){ if(e.target.closest('video'))return; vDragging=true; vLastX=e.clientX; vLastY=e.clientY; stage.classList.add('grabbing'); });
+  document.addEventListener('mousemove',function(e){ if(!vDragging)return; vTx+=e.clientX-vLastX; vTy+=e.clientY-vLastY; vLastX=e.clientX; vLastY=e.clientY; applyViewerTransform(); });
+  document.addEventListener('mouseup',function(){ if(vDragging){vDragging=false; document.getElementById('viewer-stage').classList.remove('grabbing');} });
+})();
+
+// 全局快捷键
+document.addEventListener('keydown',function(e){
+  if(e.target.tagName==='INPUT'||e.target.tagName==='TEXTAREA')return;
+  const viewerOpen = !document.getElementById('viewer-overlay').classList.contains('hidden');
+  
+  // 打分快捷键 (无论是否打开 Lightbox 都有效)
+  if(['0','1','2','3'].includes(e.key)){
+    if(viewerOpen){
+      const item=viewerItems[viewerIndex];
+      gradeCand(item.globalVi, parseInt(e.key));
+      // 自动跳到下一张未标注的
+      const nextUngraded=viewerItems.findIndex((o,i)=>i>viewerIndex && getGrade(POOL[curQ].id,o.x.group_id)===null);
+      if(nextUngraded>=0) viewerIndex=nextUngraded;
+      else if(viewerIndex<viewerItems.length-1) viewerIndex++;
+      loadViewerItem();
+    } else {
+      const vis=getVisCandidates();
+      gradeCand(vis[curC].globalVi, parseInt(e.key));
+    }
+    return;
+  }
+
+  if(viewerOpen){
+    if(e.key==='Escape') closeViewer();
+    else if(e.key==='ArrowLeft') viewerPrev();
+    else if(e.key==='ArrowRight') viewerNext();
+    else if(e.key==='+'||e.key==='=') viewerZoom(1.25);
+    else if(e.key==='-'||e.key==='_') viewerZoom(1/1.25);
+    else if(e.key==='r'||e.key==='R') viewerRotate(90);
+    else if(e.key==='l'||e.key==='L') viewerRotate(-90);
+    else if(e.key==='f'||e.key==='F') viewerFullscreen();
+    else if(e.key==='0') viewerFit();
+    else if(e.key==='1') viewerActual();
+  } else {
+    const vis=getVisCandidates();
+    if(e.key==='ArrowRight'){curC=Math.min(curC+1,vis.length-1);renderCands();}
+    else if(e.key==='ArrowLeft'){curC=Math.max(curC-1,0);renderCands();}
+    else if(e.key==='ArrowDown'){if(curQ<POOL.length-1)selectQuery(curQ+1);}
+    else if(e.key==='ArrowUp'){if(curQ>0)selectQuery(curQ-1);}
+    else if(e.key==='u'||e.key==='U'){const cb=document.getElementById('ungraded-only');cb.checked=!cb.checked;toggleUngraded(cb.checked);}
+    else if(e.key==='z'||e.key==='Z'){gradeRemaining(0);}
+  }
+});
+
+init();
+</script>
+</body>
+</html>

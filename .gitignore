@@ -1,0 +1,149 @@
+# ===================== Python =====================
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+/build/
+/dist/
+/sdist/
+/wheels/
+/eggs/
+/.eggs/
+/lib/
+/lib64/
+/var/
+/parts/
+*.egg-info/
+*.egg
+.installed.cfg
+pip-wheel-metadata/
+
+# 虚拟环境
+.venv/
+venv/
+env/
+ENV/
+.conda/
+*.conda-env
+
+# 测试 / 类型 / 缓存
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+.cache/
+.ipynb_checkpoints/
+
+media_search.egg-info/
+
+
+# ===================== 数据与隐私（务必排除）=====================
+# 媒体文件、SQLite、LanceDB、标注缓存、评测产物全部在此
+/data/
+/data-*/
+/eval/
+annot/
+vlm_cache*.jsonl
+vlm_report.json
+*.lance/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite3-journal
+
+# ===================== 模型权重 =====================
+/models/
+/hf_cache/
+/ollama_models/
+*.onnx
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.gguf
+*.h5
+ort_verify/
+
+# ===================== 媒体文件（安全兜底）=====================
+*.jpg
+*.jpeg
+*.png
+*.gif
+*.webp
+*.bmp
+*.tiff
+*.mp4
+*.mov
+*.avi
+*.mkv
+*.webm
+*.flv
+*.wmv
+*.lnk
+# 文档配图请放这里，会被重新纳入
+!docs/**
+!assets/**
+
+# ===================== 密钥与配置 =====================
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+secrets/
+*credentials*
+*api_key*
+
+# ===================== 日志与临时文件 =====================
+*.log
+/logs/
+*.tmp
+*.temp
+*.bak
+*.orig
+*.rej
+* copy.py
+* copy.*.py
+debug_*.jpg
+debug_*.png
+output*.jpg
+docs/快手上手指南 copy.md
+docs/使用指南.pdf
+docs/pornpics_links.md
+docs/META_TAGS_VISUAL.md
+docs/data.md
+
+# ===================== IDE / 编辑器 =====================
+.vscode/
+.idea/
+*.iml
+*.swp
+*.swo
+*~
+*.sublime-project
+*.sublime-workspace
+
+# ===================== 操作系统 =====================
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+Thumbs.db
+ehthumbs.db
+desktop.ini
+$RECYCLE.BIN/
+
+# ===================== 前端 =====================
+node_modules/
+package-lock.json
+yarn.lock
+.pnpm-store/

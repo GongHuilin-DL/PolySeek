@@ -1,0 +1,66 @@
+# ============================================================
+# PolySeek — Python 3.10+
+#
+# 安装顺序（重要）：
+#   1) 先按你的 CUDA 版本单独装 torch，见下方说明
+#   2) pip install -r requirements.txt
+#
+# Windows + Conda 建议：
+#   conda create -n polyseek python=3.10 -y
+#   conda activate polyseek
+# ============================================================
+
+# ---------- Web / API ----------
+fastapi>=0.110,<1.0
+uvicorn[standard]>=0.27
+sse-starlette>=2.0
+pydantic>=2.6,<3.0
+pydantic-settings>=2.2
+
+# ---------- 存储 ----------
+SQLAlchemy>=2.0,<3.0
+lancedb>=0.10
+pyarrow>=15.0
+pandas>=2.0
+
+# ---------- 数值（numpy 必须 <2，兼容 torch 2.3 / insightface ABI）----------
+numpy>=1.24,<2.0
+
+# ---------- 图像 / 视频处理 ----------
+pillow>=10.0
+ImageHash>=4.3
+opencv-python>=4.8
+scenedetect[opencv]>=0.6.4
+scikit-learn>=1.3
+
+# ---------- 图文对齐模型 ----------
+# SigLIP 2 需要 transformers >= 4.49
+transformers>=4.49
+sentencepiece>=0.2
+# torch / torchvision 请单独安装以匹配 CUDA，例如：
+#   CUDA 12.1:
+#     pip install torch==2.3.1 torchvision==0.18.1 --index-url https://download.pytorch.org/whl/cu121
+#   纯 CPU:
+#     pip install torch==2.3.1 torchvision==0.18.1 --index-url https://download.pytorch.org/whl/cpu
+
+# ---------- 人脸检测 / 识别 ----------
+insightface>=0.7.3
+# 默认 CPU 版 ONNX Runtime（无需 CUDA，最省事）
+onnxruntime>=1.17
+# 若要 GPU 加速人脸，卸掉上面这行改装匹配版本，并确认 CUDA/cuDNN 已就位：
+#   ORT 1.18.x → CUDA 12.x + cuDNN 8.x
+#   ORT 1.19+  → CUDA 12.x + cuDNN 9.x
+#   pip uninstall -y onnxruntime && pip install onnxruntime-gpu==1.18.1
+
+# ---------- HTTP / 文件监听 ----------
+httpx>=0.27
+watchdog>=4.0
+
+# ---------- 开发 / 测试 ----------
+pytest>=8.0
+
+# ---------- 可选：规模化底座（尚未启用）----------
+# alembic>=1.13            # schema 迁移
+# psycopg[binary]>=3.1     # PostgreSQL
+# celery>=5.3              # 分布式任务队列
+# redis>=5.0

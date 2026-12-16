@@ -1,0 +1,26 @@
+[project]
+name = "media-search"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = [
+  "fastapi>=0.115", "uvicorn[standard]>=0.30",
+  "pydantic>=2.7", "pydantic-settings>=2.3",
+  "sqlalchemy>=2.0", "alembic>=1.13",
+  "lancedb>=0.34", "pyarrow>=16", "numpy",
+  "pillow", "imagehash>=4.3",
+  "transformers>=4.49,<5", "torch>=2.2", "tqdm",
+]
+[project.optional-dependencies]
+face   = ["insightface>=0.7.3", "onnxruntime-gpu>=1.17"]   # 第 3 步
+worker = ["celery[redis]>=5.4", "redis>=5"]                # 第 5 步
+sse    = ["sse-starlette>=2.1"]                            # 第 4 步
+vlm    = ["accelerate", "qwen-vl-utils", "av"]             # 第 5 步
+dev    = ["pytest", "ruff"]
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+[tool.setuptools.packages.find]
+include = ["app*"]
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
