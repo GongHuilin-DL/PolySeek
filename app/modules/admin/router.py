@@ -1,10 +1,22 @@
 # app/modules/admin/router.py
-"""管理端 API：资产列表、策略化删除、标注审核、对账报告。"""
+"""管理端 API：资产列表、策略化删除、标注审核、对账报告、人脸身份管理。
+
+对账双模式（与 scripts/reconcile.py 共用 app/modules/admin/reconcile.py）：
+  GET /api/admin/reconcile                 → health（默认，秒级，只逐资产 stat 核验 DB）
+  GET /api/admin/reconcile?mode=coverage   → 链接感知全盘扫描（慢，追踪未入库积压）
+
+语义分离：
+  db_missing_file = 数据不一致（故障）
+  fs_orphan       = 未入库积压（待办，不是错误）
+"""
 from __future__ import annotations
 
+import logging
+import time
+import uuid as _uuid
+from collections import defaultdict
 from pathlib import Path
 from typing import Literal
-import pandas as pd
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
@@ -12,23 +24,40 @@ from sqlalchemy import func, select
 
 from app.core.config import settings
 from app.infra.db import SessionLocal
-from app.infra.lancedb_client import connect, ensure_face_table, ensure_media_table
+from app.infra.lancedb_client import (
+    connect, ensure_face_table, ensure_media_table, upsert_rows,
+)
 from app.infra.models import AnnotationSuggestion, Asset, AssetTag, Face, Tag
-from app.modules.admin.reconcile import reconcile
+from app.modules.admin.reconcile import (
+    build_fs_universe, build_summary, reconcile,
+)
 from app.modules.admin.service import DELETE_POLICIES, delete_asset
 from app.modules.annotation.service import AnnotationService, build_index_propagator
 
-
-
 router = APIRouter(prefix="/api/admin", tags=["admin"])
+logger = logging.getLogger("admin")
 
 
-# ---------- 依赖注入 ----------
+# ---------- 依赖与工具 ----------
 def get_annotation_service() -> AnnotationService:
     db = connect()
     media_tbl = ensure_media_table(db)
-    propagator = build_index_propagator(SessionLocal, media_tbl)
-    return AnnotationService(SessionLocal, propagator=propagator)
+    return AnnotationService(
+        SessionLocal, propagator=build_index_propagator(SessionLocal, media_tbl))
+
+
+def _face_table():
+    return ensure_face_table(connect(), settings.face_dim)
+
+
+def _sql_in(values) -> str:
+    """构造 LanceDB IN 列表（转义单引号）。"""
+    return ", ".join("'" + str(v).replace("'", "''") + "'" for v in values)
+
+
+def _chunks(seq, n=200):
+    for i in range(0, len(seq), n):
+        yield seq[i:i + n]
 
 
 # ---------- 数据模型 ----------
@@ -58,18 +87,27 @@ class SuggestionResponse(BaseModel):
     kind: Literal["description", "tag"]
     value: str
     source: str
-    # status: Literal["proposed", "approved", "rejected"]
     status: Literal["proposed", "approved", "rejected"] | None = "proposed"
     reviewer: str | None
     created_at: str
     reviewed_at: str | None
 
 
+class SuggestionListPaginated(BaseModel):
+    items: list[SuggestionResponse]
+    total: int
+    page: int
+    page_size: int
+
+
 class ReconcileResponse(BaseModel):
     db_missing_file: list[dict]
-    fs_orphan: list[str]
+    fs_orphan: list[str]                 # 已截断，全量计数见 summary
     islands: list[dict]
     summary: dict
+    fs_orphan_by_dir: list[dict] = []
+    fs_orphan_by_ext: list[dict] = []
+    scan: dict | None = None
 
 
 # ---------- 资产列表 ----------
@@ -83,65 +121,41 @@ def list_assets(
     sort_by: Literal["created_at", "asset_id"] = "created_at",
     sort_order: Literal["asc", "desc"] = "desc",
 ):
-    """资产列表（分页、过滤、排序）。"""
+    """资产列表（服务端分页、过滤、排序）。标签批量查询，消除 N+1。"""
     with SessionLocal() as s:
-        # 基础查询
         query = select(Asset)
-
-        # 过滤
         if media_type:
             query = query.where(Asset.media_type == media_type)
         if is_searchable is not None:
             query = query.where(Asset.is_searchable == is_searchable)
         if tag:
-            # 子查询：找出包含指定标签的 asset_id
-            tag_query = (
-                select(AssetTag.asset_id)
-                .join(Tag, Tag.tag_id == AssetTag.tag_id)
-                .where(Tag.name == tag)
-            )
+            tag_query = (select(AssetTag.asset_id)
+                         .join(Tag, Tag.tag_id == AssetTag.tag_id)
+                         .where(Tag.name == tag))
             query = query.where(Asset.asset_id.in_(tag_query))
 
-        # 总数
         total = s.execute(select(func.count()).select_from(query.subquery())).scalar()
 
-        # 排序
         sort_col = getattr(Asset, sort_by)
-        if sort_order == "desc":
-            query = query.order_by(sort_col.desc())
-        else:
-            query = query.order_by(sort_col.asc())
+        query = query.order_by(sort_col.desc() if sort_order == "desc" else sort_col.asc())
+        assets = s.execute(
+            query.offset((page - 1) * page_size).limit(page_size)).scalars().all()
 
-        # 分页
-        offset = (page - 1) * page_size
-        query = query.offset(offset).limit(page_size)
+        tag_map: dict[str, list[str]] = defaultdict(list)
+        ids = [a.asset_id for a in assets]
+        if ids:
+            for aid, name in s.execute(
+                    select(AssetTag.asset_id, Tag.name)
+                    .join(Tag, Tag.tag_id == AssetTag.tag_id)
+                    .where(AssetTag.asset_id.in_(ids))).all():
+                tag_map[aid].append(name)
 
-        assets = s.execute(query).scalars().all()
-
-        # 查询每个资产的标签
-        items = []
-        for a in assets:
-            tags = s.execute(
-                select(Tag.name)
-                .join(AssetTag, AssetTag.tag_id == Tag.tag_id)
-                .where(AssetTag.asset_id == a.asset_id)
-            ).scalars().all()
-
-            items.append(
-                AssetListResponse(
-                    asset_id=a.asset_id,
-                    node_id=a.node_id,
-                    media_type=a.media_type,
-                    file_path=a.file_path,
-                    title=a.title,
-                    description=a.description,
-                    is_searchable=bool(a.is_searchable),
-                    has_mosaic=bool(a.has_mosaic),
-                    tags=sorted(tags),
-                    created_at=a.created_at,
-                )
-            )
-
+        items = [AssetListResponse(
+            asset_id=a.asset_id, node_id=a.node_id, media_type=a.media_type,
+            file_path=a.file_path, title=a.title, description=a.description,
+            is_searchable=bool(a.is_searchable), has_mosaic=bool(a.has_mosaic),
+            tags=sorted(tag_map.get(a.asset_id, [])), created_at=a.created_at,
+        ) for a in assets]
     return AssetListPaginated(items=items, total=total, page=page, page_size=page_size)
 
 
@@ -152,31 +166,20 @@ def delete_asset_endpoint(
     policy: Literal["soft", "index_only", "index_file"] = "soft",
     operator: str = "cli",
 ):
-    """策略化删除资产。
-    - soft: 隐藏（is_searchable=False），文件/索引/DB 全保留
-    - index_only: 删向量+人脸索引，保留文件与 DB 行
-    - index_file: 删向量+人脸索引 + 删文件 + 硬删 DB 行
-    """
+    """soft 隐藏 / index_only 删索引保留文件 / index_file 删索引+文件+DB 行。"""
     db = connect()
     media_tbl = ensure_media_table(db)
-    face_tbl = ensure_face_table(db)
-
+    face_tbl = ensure_face_table(db, settings.face_dim)
     try:
         action = delete_asset(SessionLocal, media_tbl, asset_id, policy, operator, face_tbl)
         return {"status": "ok", "action": action, "asset_id": asset_id}
     except KeyError:
-        raise HTTPException(status_code=404, detail=f"Asset {asset_id} not found")
+        raise HTTPException(404, detail=f"Asset {asset_id} not found")
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(400, detail=str(e))
 
 
-# ---------- 标注审核工作台 ----------
-class SuggestionListPaginated(BaseModel):
-    items: list[SuggestionResponse]
-    total: int
-    page: int
-    page_size: int
-
+# ---------- 标注审核 ----------
 @router.get("/suggestions", response_model=SuggestionListPaginated)
 def list_suggestions(
     status: Literal["proposed", "approved", "rejected"] | None = "proposed",
@@ -185,7 +188,6 @@ def list_suggestions(
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=200),
 ):
-    """列出标注建议（服务端分页，避免大数据量卡死前端）。"""
     with SessionLocal() as s:
         query = select(AnnotationSuggestion)
         if status:
@@ -194,210 +196,183 @@ def list_suggestions(
             query = query.where(AnnotationSuggestion.asset_id == asset_id)
         if kind:
             query = query.where(AnnotationSuggestion.kind == kind)
-            
-        # 计算总数
+
         total = s.execute(select(func.count()).select_from(query.subquery())).scalar()
-        
-        # 排序与分页
         query = query.order_by(AnnotationSuggestion.created_at.desc())
-        offset = (page - 1) * page_size
-        suggestions = s.execute(query.offset(offset).limit(page_size)).scalars().all()
-        
-        items = [
-            SuggestionResponse(
-                suggestion_id=sug.suggestion_id, asset_id=sug.asset_id,
-                kind=sug.kind, value=sug.value, source=sug.source,
-                status=sug.status, reviewer=sug.reviewer,
-                created_at=sug.created_at, reviewed_at=sug.reviewed_at,
-            ) for sug in suggestions
-        ]
-        
+        rows = s.execute(
+            query.offset((page - 1) * page_size).limit(page_size)).scalars().all()
+
+        items = [SuggestionResponse(
+            suggestion_id=x.suggestion_id, asset_id=x.asset_id, kind=x.kind,
+            value=x.value, source=x.source, status=x.status, reviewer=x.reviewer,
+            created_at=x.created_at, reviewed_at=x.reviewed_at,
+        ) for x in rows]
     return SuggestionListPaginated(items=items, total=total, page=page, page_size=page_size)
+
+
 @router.post("/suggestions/{suggestion_id}/approve")
-def approve_suggestion(
-    suggestion_id: str,
-    reviewer: str = "human",
-    ann: AnnotationService = Depends(get_annotation_service),
-):
-    """批准标注建议（回写资产 + 同步投影）。"""
+def approve_suggestion(suggestion_id: str, reviewer: str = "human",
+                       ann: AnnotationService = Depends(get_annotation_service)):
     try:
         ann.approve(suggestion_id, reviewer)
         return {"status": "ok", "suggestion_id": suggestion_id, "action": "approved"}
     except KeyError:
-        raise HTTPException(status_code=404, detail=f"Suggestion {suggestion_id} not found")
+        raise HTTPException(404, detail=f"Suggestion {suggestion_id} not found")
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(400, detail=str(e))
 
 
 @router.post("/suggestions/{suggestion_id}/reject")
-def reject_suggestion(
-    suggestion_id: str,
-    reviewer: str = "human",
-    ann: AnnotationService = Depends(get_annotation_service),
-):
-    """拒绝标注建议。"""
+def reject_suggestion(suggestion_id: str, reviewer: str = "human",
+                      ann: AnnotationService = Depends(get_annotation_service)):
     try:
         ann.reject(suggestion_id, reviewer)
         return {"status": "ok", "suggestion_id": suggestion_id, "action": "rejected"}
     except KeyError:
-        raise HTTPException(status_code=404, detail=f"Suggestion {suggestion_id} not found")
+        raise HTTPException(404, detail=f"Suggestion {suggestion_id} not found")
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(400, detail=str(e))
 
 
 # ---------- 对账报告 ----------
 @router.get("/reconcile", response_model=ReconcileResponse)
-def reconcile_report():
-    """目录-数据库对账报告。
-    返回三类差异：
-    - db_missing_file: DB 有记录但文件不存在
-    - fs_orphan: 文件存在但 DB 无记录
-    - islands: is_searchable=False 的孤岛资产
+def reconcile_report(
+    mode: Literal["health", "coverage"] = Query(
+        "health", description="health=只核验DB(秒级) / coverage=全盘扫描(慢)"),
+    follow_links: bool = Query(True, description="是否进入目录符号链接 / junction"),
+    max_depth: int = Query(40, ge=0, le=200),
+    stat_check: bool = Query(True, description="逐资产 stat 权威判定文件是否存在"),
+    orphan_limit: int = Query(200, ge=0, le=10000,
+                              description="响应最多返回多少条孤儿路径；全量走脚本导 CSV"),
+    aggregate_depth: int = Query(4, ge=1, le=8),
+    root: list[str] | None = Query(default=None, description="额外扫描根，可重复"),
+    exclude_dir: list[str] | None = Query(default=None, description="排除目录名，可重复"),
+):
+    """对账报告。
+
+    db_missing_file → 逐资产 stat 判定，免疫扫描范围 / 目录链接问题
+    fs_orphan       → 仅 coverage 模式计算，表示"该入库但还没入库"
     """
-    MEDIA_EXT = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".mp4", ".mov", ".avi", ".mkv"}
+    t0 = time.perf_counter()
+    roots = [Path(r) for r in (root or [])] or [settings.samples_dir]
+    print(f"[reconcile] ▶ mode={mode} follow_links={follow_links} "
+          f"roots={[str(r) for r in roots]}", flush=True)
 
-    with SessionLocal() as s:
-        db_assets = [
-            {
-                "asset_id": a.asset_id,
-                "file_path": a.file_path,
-                "is_searchable": bool(a.is_searchable),
-                "media_type": a.media_type,
-            }
-            for a in s.execute(select(Asset)).scalars().all()
-        ]
+    try:
+        with SessionLocal() as s:
+            db_assets = [
+                {"asset_id": a.asset_id, "file_path": a.file_path,
+                 "is_searchable": bool(a.is_searchable), "media_type": a.media_type}
+                for a in s.execute(select(Asset)).scalars().all()
+            ]
 
-    fs_files = {
-        p.resolve().as_posix()
-        for p in settings.data_dir.rglob("*")
-        if p.is_file() and p.suffix.lower() in MEDIA_EXT
-    }
+        fs_files, scan = build_fs_universe(
+            db_assets, roots, mode=mode,
+            follow_links=follow_links, max_depth=max_depth,
+            do_stat=stat_check, data_dir=settings.data_dir,
+            exclude_dirs=set(exclude_dir) if exclude_dir else None)
 
-    result = reconcile(db_assets, fs_files)
+        result = reconcile(db_assets, fs_files,
+                           orphan_limit=orphan_limit, aggregate_depth=aggregate_depth)
 
-    summary = {
-        "total_db_assets": len(db_assets),
-        "total_fs_files": len(fs_files),
-        "db_missing_file_count": len(result["db_missing_file"]),
-        "fs_orphan_count": len(result["fs_orphan"]),
-        "islands_count": len(result["islands"]),
-    }
+        coverage_checked = scan.get("coverage_checked", mode == "coverage")
+        summary = build_summary(result, db_assets, fs_files,
+                                coverage_checked=coverage_checked)
+        summary.update({
+            "mode": mode,
+            "n_scanned": scan.get("n_scanned", 0),
+            "n_db_existing": scan.get("n_db_existing", 0),
+            "n_external": (scan.get("external") or {}).get("n_external", 0),
+            "n_dir_links": len(scan.get("dir_links") or []),
+            "follow_links": follow_links,
+            "stat_check": stat_check,
+        })
 
-    return ReconcileResponse(
-        db_missing_file=result["db_missing_file"],
-        fs_orphan=result["fs_orphan"],
-        islands=result["islands"],
-        summary=summary,
-    )
+        resp = ReconcileResponse(
+            db_missing_file=result["db_missing_file"],
+            fs_orphan=result["fs_orphan"],
+            islands=result["islands"],
+            summary=summary,
+            fs_orphan_by_dir=result.get("fs_orphan_by_dir") or [],
+            fs_orphan_by_ext=result.get("fs_orphan_by_ext") or [],
+            scan=scan,
+        )
+        print(f"[reconcile] ✔ {time.perf_counter() - t0:.1f}s "
+              f"db={summary['total_db_assets']} "
+              f"missing={summary['db_missing_file_count']} "
+              f"backlog={summary.get('fs_orphan_count')} "
+              f"scanned={summary['n_scanned']}", flush=True)
+        return resp
 
-# 在文件末尾添加
+    except Exception as e:
+        import traceback
+        tb = traceback.format_exc()
+        print(f"[reconcile] ✗ 内部错误:\n{tb}", flush=True)
+        raise HTTPException(500, detail={"error": f"{type(e).__name__}: {e}",
+                                         "traceback": tb})
 
-# ---------- 人脸身份管理 ----------
-class PersonResponse(BaseModel):
+
+# ---------- 人脸身份 ----------
+class PersonMergeRequest(BaseModel):
+    target: str
+    sources: list[str]
+
+
+class PersonSplitRequest(BaseModel):
     person_id: str
-    face_count: int
     face_ids: list[str]
+
+
+def _read_face_rows(columns: list[str], where: str | None = None) -> list[dict]:
+    """只读必要列，避免把 512 维向量整表拉进内存。"""
+    tbl = _face_table()
+    try:
+        return tbl.to_lance().to_table(columns=columns, filter=where).to_pylist()
+    except Exception:
+        return tbl.to_lance().to_table(filter=where).to_pylist()
+
 
 @router.get("/persons")
 def list_persons():
-    """从 LanceDB face_vectors 读取已聚类人脸（含 bbox），关联 Asset 拿预览路径。"""
-    import pandas as pd
-    from sqlalchemy import select
-    from app.infra.db import SessionLocal
-    from app.infra.models import Asset
-    from app.infra.lancedb_client import connect, ensure_face_table
-
-    tbl = ensure_face_table(connect())
-    df = tbl.to_pandas()
-
-    def _v(row, col):
-        x = row.get(col)
-        return None if x is None or pd.isna(x) else x
-
-    rows = df[df["person_id"].notna()] if "person_id" in df.columns else df.iloc[0:0]
-
+    """已聚类人脸（含 bbox），关联 Asset 拿预览路径。"""
+    rows = _read_face_rows(["vector_id", "asset_id", "person_id", "bbox"])
     with SessionLocal() as s:
-        paths = {a.asset_id: a.file_path for a in s.execute(select(Asset)).scalars()}
+        paths = dict(s.execute(select(Asset.asset_id, Asset.file_path)).all())
 
-    persons = {}
-    for _, row in rows.iterrows():
-        pid = _v(row, "person_id")
-        if pid is None:
+    persons: dict = {}
+    for r in rows:
+        pid = r.get("person_id")
+        if not pid:
             continue
-        fid = _v(row, "vector_id") or _v(row, "face_id")
-        aid = _v(row, "asset_id")
+        aid = r.get("asset_id")
         p = persons.setdefault(pid, {"person_id": pid, "face_count": 0, "faces": []})
         p["face_count"] += 1
-        p["faces"].append({
-            "face_id": fid,
-            "asset_id": aid,
-            "file_path": paths.get(aid),
-            "bbox": _v(row, "bbox"),
-        })
+        p["faces"].append({"face_id": r.get("vector_id"), "asset_id": aid,
+                           "file_path": paths.get(aid), "bbox": r.get("bbox")})
     return sorted(persons.values(), key=lambda x: -x["face_count"])
-    
-
-@router.post("/persons/{person_id}/split")
-def split_person(person_id: str, face_ids: list[str]):
-    """从身份中拆分出指定的人脸，形成新身份。"""
-    if not face_ids:
-        raise HTTPException(status_code=400, detail="至少需要 1 个人脸才能拆分")
-    
-    import uuid
-    new_person_id = f"person_{uuid.uuid4().hex[:8]}"
-    
-    with SessionLocal() as s:
-        # 将指定人脸的 person_id 改为新的 person_id
-        for fid in face_ids:
-            face = s.get(Face, fid)
-            if face is not None and face.person_id == person_id:
-                face.person_id = new_person_id
-        s.commit()
-    
-    return {
-        "status": "ok",
-        "original_person_id": person_id,
-        "split_face_ids": face_ids,
-        "new_person_id": new_person_id,
-    }
-
-# ============ 身份合并 / 拆分 ============
-import uuid as _uuid
-from pydantic import BaseModel as _BaseModel
-
-
-class PersonMergeRequest(_BaseModel):
-    target: str                # 保留的 person_id
-    sources: list[str]         # 要合并进 target 的 person_id 列表
-
-
-class PersonSplitRequest(_BaseModel):
-    person_id: str             # 要拆分的身份
-    face_ids: list[str]        # 要拆出去的 face_id 列表
 
 
 def _bulk_update_person_ids(updates: dict) -> int:
-    """updates: {face_id(vector_id): new_person_id}，同时更新 LanceDB + SQLite。
-    返回实际修改的行数。"""
-    from app.infra.lancedb_client import connect, ensure_face_table, upsert_rows
-    from app.infra.db import SessionLocal
-    from app.infra.models import Face
-
-    tbl = ensure_face_table(connect())
-    rows = tbl.to_lance().to_table().to_pylist()
+    """updates: {vector_id: new_person_id}。只重写受影响行，分块控内存。"""
+    if not updates:
+        return 0
+    tbl = _face_table()
     changed = 0
-    for r in rows:
-        if r["vector_id"] in updates:
+    for chunk in _chunks(list(updates), 200):
+        rows = tbl.to_lance().to_table(
+            filter=f"vector_id IN ({_sql_in(chunk)})").to_pylist()
+        if not rows:
+            continue
+        for r in rows:
             r["person_id"] = updates[r["vector_id"]]
-            changed += 1
-    if changed:
         upsert_rows(tbl, rows)
+        changed += len(rows)
 
     with SessionLocal() as s:
-        for face_id, new_pid in updates.items():
-            face = s.get(Face, face_id)
-            if face is not None:
-                face.person_id = new_pid
+        for fid, pid in updates.items():
+            f = s.get(Face, fid)
+            if f is not None:
+                f.person_id = pid
         s.commit()
     return changed
 
@@ -410,26 +385,38 @@ def merge_persons(req: PersonMergeRequest):
     if not req.sources:
         return {"status": "error", "detail": "sources 不能为空"}
 
-    tbl = ensure_face_table(connect())
-    df = tbl.to_pandas()
-    df = df[df["person_id"].isin(req.sources)]
-    if df.empty:
+    try:
+        rows = _read_face_rows(["vector_id", "person_id"],
+                               f"person_id IN ({_sql_in(req.sources)})")
+    except Exception as e:
+        return {"status": "error",
+                "detail": f"读取人脸失败（person_id 列可能缺失，先跑 fix_faces_schema.py）: {e}"}
+    if not rows:
         return {"status": "error", "detail": "sources 里没有任何人脸向量"}
 
-    updates = {row["vector_id"]: req.target for _, row in df.iterrows()}
-    n = _bulk_update_person_ids(updates)
+    n = _bulk_update_person_ids({r["vector_id"]: req.target
+                                 for r in rows if r.get("vector_id")})
     return {"status": "ok", "merged_faces": n, "target": req.target,
             "sources_absorbed": req.sources}
 
 
 @router.post("/persons/split")
 def split_person(req: PersonSplitRequest):
-    """拆分身份：将指定 face_ids 从 person_id 拆出为新身份。"""
+    """拆分身份：只允许拆出确实属于该身份的人脸，避免误改其它身份。"""
     if not req.face_ids:
         return {"status": "error", "detail": "face_ids 不能为空"}
 
+    rows = _read_face_rows(["vector_id", "person_id"],
+                           f"vector_id IN ({_sql_in(req.face_ids)})")
+    owned = [r["vector_id"] for r in rows
+             if r.get("person_id") == req.person_id and r.get("vector_id")]
+    ignored = sorted(set(req.face_ids) - set(owned))
+    if not owned:
+        return {"status": "error",
+                "detail": f"指定人脸都不属于 {req.person_id}",
+                "ignored_faces": ignored}
+
     new_pid = f"person_{_uuid.uuid4().hex[:8]}"
-    updates = {fid: new_pid for fid in req.face_ids}
-    n = _bulk_update_person_ids(updates)
+    n = _bulk_update_person_ids({fid: new_pid for fid in owned})
     return {"status": "ok", "moved_faces": n, "from": req.person_id,
-            "new_person_id": new_pid}
+            "new_person_id": new_pid, "ignored_faces": ignored}

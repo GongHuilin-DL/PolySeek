@@ -217,10 +217,29 @@
 
         <!-- 对账报告面板 -->
         <div id="panel-reconcile" class="panel hidden space-y-6">
-            <div class="bg-white dark:bg-slate-800 p-6 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700">
+            <!-- <div class="bg-white dark:bg-slate-800 p-6 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700">
                 <button onclick="loadReconcile()" class="inline-flex items-center px-4 py-2 border border-transparent text-sm font-medium rounded-lg shadow-sm text-white bg-primary hover:bg-primary-hover transition-colors">生成最新对账报告</button>
             </div>
-            <div id="reconcile-report" class="space-y-6"></div>
+            <div id="reconcile-report" class="space-y-6"></div> -->
+            
+            <!-- <div class="bg-white dark:bg-slate-800 p-6 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700 flex flex-wrap items-center gap-4">
+                <label class="flex items-center gap-2 cursor-pointer select-none">
+                    <input type="checkbox" id="reconcile-coverage" class="w-4 h-4" style="accent-color:rgb(var(--c-primary))">
+                    <span class="text-sm text-slate-700 dark:text-slate-300">同时扫描未入库文件（慢，大目录可能数分钟）</span>
+                </label>
+                <button onclick="loadReconcile()" class="inline-flex items-center px-4 py-2 border border-transparent text-sm font-medium rounded-lg shadow-sm text-white bg-primary hover:bg-primary-hover transition-colors">生成对账报告</button>
+                <span id="reconcile-hint" class="text-sm text-slate-500 dark:text-slate-400"></span>
+            </div> -->
+
+            <div class="bg-white dark:bg-slate-800 p-6 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700 flex flex-wrap items-center gap-4">
+                <label class="flex items-center gap-2 cursor-pointer select-none">
+                    <input type="checkbox" id="reconcile-coverage" class="w-4 h-4">
+                    <span class="text-sm text-slate-700 dark:text-slate-300">同时扫描未入库文件（慢，大目录可能数分钟）</span>
+                </label>
+                <button id="btn-reconcile" onclick="loadReconcile()" class="inline-flex items-center px-4 py-2 border border-transparent text-sm font-medium rounded-lg shadow-sm text-white bg-primary hover:bg-primary-hover transition-colors">生成对账报告</button>
+                <span id="reconcile-hint" class="text-sm text-slate-500 dark:text-slate-400"></span>
+            </div>
+
         </div>
     </div>
 
@@ -571,24 +590,95 @@ function toggleSplitFace(fid){ if(personMode!=='split')return; if(splitSelected.
 function updateSplitToolbar(){ const info=document.getElementById('split-info'); if(splitPersonId && splitSelected.size>0){ info.textContent=`从 ${splitPersonId} 拆出 ${splitSelected.size} 张人脸`; } else { info.textContent=`点击人脸缩略图选择要拆出的（当前 ${splitSelected.size} 张）`; } }
 async function executeSplit(){ if(!splitPersonId || splitSelected.size===0){ alert('请先选择要拆出的人脸'); return; } if(!confirm(`确认将 ${splitSelected.size} 张人脸从 ${splitPersonId} 拆为新身份？`))return; try{ const res=await fetch(`${API_BASE}/api/admin/persons/split`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({person_id:splitPersonId,face_ids:[...splitSelected]})}); const data=await res.json(); if(res.ok && data.status==='ok') alert(`✓ 拆分成功：${data.moved_faces} 张人脸 → ${data.new_person_id}`); else alert('✗ 拆分失败:\n'+JSON.stringify(data.detail||data,null,2)); }catch(e){ alert('请求失败: '+e.message); } cancelSplitMode(); loadPersons(); }
 
+
 /* ============ 对账报告 ============ */
-async function loadReconcile(){
-    const c=document.getElementById('reconcile-report');
-    c.innerHTML='<div class="text-center py-12 text-slate-500">生成报告中...</div>';
-    try{ const res=await fetch(`${API_BASE}/api/admin/reconcile`); renderReconcileReport(await res.json()); }
-    catch(err){ c.innerHTML=`<div class="text-center py-12 text-red-500">生成失败: ${err.message}</div>`; }
-}
-function renderReconcileReport(data){
-    const c=document.getElementById('reconcile-report'), s=data.summary;
-    c.innerHTML=`<div class="grid grid-cols-1 md:grid-cols-3 gap-6">
-        <div class="bg-white dark:bg-slate-800 p-6 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700 text-center"><div class="text-3xl font-bold">${s.total_db_assets}</div><div class="text-sm text-slate-500 dark:text-slate-400 mt-1">DB 资产总数</div></div>
-        <div class="bg-white dark:bg-slate-800 p-6 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700 text-center"><div class="text-3xl font-bold">${s.total_fs_files}</div><div class="text-sm text-slate-500 dark:text-slate-400 mt-1">文件系统文件数</div></div>
-        <div class="bg-white dark:bg-slate-800 p-6 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700 text-center"><div class="text-3xl font-bold ${(s.db_missing_file_count>0||s.fs_orphan_count>0)?'text-red-600':'text-green-600'}">${s.db_missing_file_count+s.fs_orphan_count}</div><div class="text-sm text-slate-500 dark:text-slate-400 mt-1">差异总数</div></div>
-    </div>
-    ${s.db_missing_file_count>0?`<div class="bg-white dark:bg-slate-800 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700 overflow-hidden"><div class="px-6 py-4 border-b border-slate-200 dark:border-slate-700 bg-red-50 dark:bg-red-900/20"><h3 class="text-sm font-semibold text-red-800 dark:text-red-300">⚠️ DB-FS 缺失</h3></div><div class="overflow-x-auto"><table class="min-w-full divide-y divide-slate-200 dark:divide-slate-700"><tbody class="divide-y divide-slate-200 dark:divide-slate-700">${data.db_missing_file.slice(0,20).map(i=>`<tr><td class="px-6 py-3 text-sm font-mono text-slate-600 dark:text-slate-300">${i.asset_id.substring(0,8)}...</td><td class="px-6 py-3 text-sm text-slate-700 dark:text-slate-300 truncate max-w-md">${i.file_path}</td></tr>`).join('')}</tbody></table>${data.db_missing_file.length>20?`<div class="px-6 py-3 text-sm text-slate-500">... 还有 ${data.db_missing_file.length-20} 条</div>`:''}</div></div>`:''}
-    ${s.fs_orphan_count>0?`<div class="bg-white dark:bg-slate-800 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700 overflow-hidden"><div class="px-6 py-4 border-b border-slate-200 dark:border-slate-700 bg-yellow-50 dark:bg-yellow-900/20"><h3 class="text-sm font-semibold text-yellow-800 dark:text-yellow-300">⚠️ FS-DB 孤儿文件</h3></div><div class="p-6"><ul class="space-y-2">${data.fs_orphan.slice(0,20).map(f=>`<li class="text-sm font-mono bg-slate-50 dark:bg-slate-700 px-3 py-2 rounded break-all">${f}</li>`).join('')}</ul>${data.fs_orphan.length>20?`<div class="mt-4 text-sm text-slate-500">... 还有 ${data.fs_orphan.length-20} 个</div>`:''}</div></div>`:''}
-    ${s.db_missing_file_count===0&&s.fs_orphan_count===0?`<div class="bg-green-50 dark:bg-green-900/20 border border-green-200 dark:border-green-800 rounded-xl p-6 text-center"><div class="text-green-800 dark:text-green-300 font-semibold text-lg">🎉 完美同步！</div><div class="text-green-600 dark:text-green-400 text-sm mt-1">数据库与文件系统完全一致。</div></div>`:''}`;
-}
+// async function loadReconcile(){
+//     const c=document.getElementById('reconcile-report');
+//     c.innerHTML='<div class="text-center py-12 text-slate-500">生成报告中...</div>';
+//     try{ const res=await fetch(`${API_BASE}/api/admin/reconcile`); renderReconcileReport(await res.json()); }
+//     catch(err){ c.innerHTML=`<div class="text-center py-12 text-red-500">生成失败: ${err.message}</div>`; }
+// }
+// async function loadReconcile(){
+//     const c=document.getElementById('reconcile-report');
+//     const cov=document.getElementById('reconcile-coverage')?.checked;
+//     const hint=document.getElementById('reconcile-hint');
+//     c.innerHTML='<div class="text-center py-12 text-slate-500">生成报告中...</div>';
+//     if(hint) hint.textContent = cov ? '正在全盘扫描，请勿重复点击…' : '正在核验数据库…';
+//     const t0=Date.now();
+//     try{
+//         const url=`${API_BASE}/api/admin/reconcile?mode=${cov?'coverage':'health'}`;
+//         const res=await fetch(url);
+//         if(!res.ok){ const e=await res.json().catch(()=>({})); throw new Error('HTTP '+res.status+': '+JSON.stringify(e.detail||e)); }
+//         const data=await res.json();
+//         renderReconcileReport(data);
+//         if(hint) hint.textContent = `耗时 ${((Date.now()-t0)/1000).toFixed(1)}s`;
+//     }catch(err){
+//         c.innerHTML=`<div class="text-center py-12 text-red-500">生成失败: ${err.message}</div>`;
+//         if(hint) hint.textContent='';
+//     }
+// }
+// function renderReconcileReport(data){
+//     const c=document.getElementById('reconcile-report'), s=data.summary;
+//     c.innerHTML=`<div class="grid grid-cols-1 md:grid-cols-3 gap-6">
+//         <div class="bg-white dark:bg-slate-800 p-6 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700 text-center"><div class="text-3xl font-bold">${s.total_db_assets}</div><div class="text-sm text-slate-500 dark:text-slate-400 mt-1">DB 资产总数</div></div>
+//         <div class="bg-white dark:bg-slate-800 p-6 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700 text-center"><div class="text-3xl font-bold">${s.total_fs_files}</div><div class="text-sm text-slate-500 dark:text-slate-400 mt-1">文件系统文件数</div></div>
+//         <div class="bg-white dark:bg-slate-800 p-6 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700 text-center"><div class="text-3xl font-bold ${(s.db_missing_file_count>0||s.fs_orphan_count>0)?'text-red-600':'text-green-600'}">${s.db_missing_file_count+s.fs_orphan_count}</div><div class="text-sm text-slate-500 dark:text-slate-400 mt-1">差异总数</div></div>
+//     </div>
+//     ${s.db_missing_file_count>0?`<div class="bg-white dark:bg-slate-800 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700 overflow-hidden"><div class="px-6 py-4 border-b border-slate-200 dark:border-slate-700 bg-red-50 dark:bg-red-900/20"><h3 class="text-sm font-semibold text-red-800 dark:text-red-300">⚠️ DB-FS 缺失</h3></div><div class="overflow-x-auto"><table class="min-w-full divide-y divide-slate-200 dark:divide-slate-700"><tbody class="divide-y divide-slate-200 dark:divide-slate-700">${data.db_missing_file.slice(0,20).map(i=>`<tr><td class="px-6 py-3 text-sm font-mono text-slate-600 dark:text-slate-300">${i.asset_id.substring(0,8)}...</td><td class="px-6 py-3 text-sm text-slate-700 dark:text-slate-300 truncate max-w-md">${i.file_path}</td></tr>`).join('')}</tbody></table>${data.db_missing_file.length>20?`<div class="px-6 py-3 text-sm text-slate-500">... 还有 ${data.db_missing_file.length-20} 条</div>`:''}</div></div>`:''}
+//     ${s.fs_orphan_count>0?`<div class="bg-white dark:bg-slate-800 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700 overflow-hidden"><div class="px-6 py-4 border-b border-slate-200 dark:border-slate-700 bg-yellow-50 dark:bg-yellow-900/20"><h3 class="text-sm font-semibold text-yellow-800 dark:text-yellow-300">⚠️ FS-DB 孤儿文件</h3></div><div class="p-6"><ul class="space-y-2">${data.fs_orphan.slice(0,20).map(f=>`<li class="text-sm font-mono bg-slate-50 dark:bg-slate-700 px-3 py-2 rounded break-all">${f}</li>`).join('')}</ul>${data.fs_orphan.length>20?`<div class="mt-4 text-sm text-slate-500">... 还有 ${data.fs_orphan.length-20} 个</div>`:''}</div></div>`:''}
+//     ${s.db_missing_file_count===0&&s.fs_orphan_count===0?`<div class="bg-green-50 dark:bg-green-900/20 border border-green-200 dark:border-green-800 rounded-xl p-6 text-center"><div class="text-green-800 dark:text-green-300 font-semibold text-lg">🎉 完美同步！</div><div class="text-green-600 dark:text-green-400 text-sm mt-1">数据库与文件系统完全一致。</div></div>`:''}`;
+// }
+// function renderReconcileReport(data){
+//     const c=document.getElementById('reconcile-report'), s=data.summary||{};
+//     const bad=s.db_missing_file_count||0;
+//     const backlog=s.coverage_checked ? (s.fs_orphan_count||0) : null;
+//     const card=(v,label,cls,sub)=>`
+//         <div class="bg-white dark:bg-slate-800 p-6 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700 text-center">
+//             <div class="text-3xl font-bold ${cls}">${v}</div>
+//             <div class="text-sm text-slate-500 dark:text-slate-400 mt-1">${label}</div>
+//             ${sub?`<div class="text-xs text-slate-400 mt-1">${sub}</div>`:''}
+//         </div>`;
+
+//     let html=`<div class="grid grid-cols-1 md:grid-cols-4 gap-6">
+//         ${card(s.total_db_assets,'DB 资产总数','')}
+//         ${card(s.n_db_existing??'-','文件真实存在','text-green-600','逐资产 stat 核验')}
+//         ${card(bad,'🔴 数据不一致',bad>0?'text-red-600':'text-green-600','DB 有记录但文件不可达')}
+//         ${card(backlog===null?'未检查':backlog,'🟡 待入库积压',
+//                backlog===null?'text-slate-400':(backlog>0?'text-amber-600':'text-green-600'),
+//                backlog===null?'勾选上方选项后扫描':'目录里有但还没入库')}
+//     </div>`;
+
+//     if(backlog!==null && backlog>0){
+//         html+=`<div class="bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 rounded-xl p-4 text-sm text-amber-800 dark:text-amber-300">
+//             ℹ️ ${backlog} 个文件尚未入库，这是<b>待办积压</b>，不是数据错误。
+//             ${s.fs_orphan_truncated?`响应仅展示前 ${(data.fs_orphan||[]).length} 条，全量请用 <code>python scripts/reconcile.py --mode coverage</code> 导 CSV。`:''}
+//         </div>`;
+//         const byDir=data.fs_orphan_by_dir||[];
+//         if(byDir.length){
+//             html+=`<div class="bg-white dark:bg-slate-800 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700 overflow-hidden">
+//                 <div class="px-6 py-3 border-b border-slate-200 dark:border-slate-700 font-semibold text-sm">📂 积压目录分布</div>
+//                 <table class="min-w-full divide-y divide-slate-200 dark:divide-slate-700"><tbody class="divide-y divide-slate-200 dark:divide-slate-700">
+//                 ${byDir.slice(0,20).map(r=>`<tr><td class="px-6 py-2 text-sm font-mono text-slate-700 dark:text-slate-300 break-all">${r.dir}</td><td class="px-6 py-2 text-sm text-right font-medium text-amber-600">${r.count}</td></tr>`).join('')}
+//                 </tbody></table></div>`;
+//         }
+//     }
+
+//     if(bad>0){
+//         html+=`<div class="bg-white dark:bg-slate-800 rounded-xl shadow-sm border border-red-300 dark:border-red-800 overflow-hidden">
+//             <div class="px-6 py-3 bg-red-50 dark:bg-red-900/20 border-b border-red-200 dark:border-red-800 font-semibold text-sm text-red-800 dark:text-red-300">⚠️ 文件不可达（先检查盘符/挂载，勿直接清理）</div>
+//             <table class="min-w-full divide-y divide-slate-200 dark:divide-slate-700"><tbody class="divide-y divide-slate-200 dark:divide-slate-700">
+//             ${(data.db_missing_file||[]).slice(0,20).map(i=>`<tr><td class="px-6 py-2 text-sm font-mono">${i.asset_id.substring(0,8)}...</td><td class="px-6 py-2 text-sm break-all">${i.file_path}</td></tr>`).join('')}
+//             </tbody></table></div>`;
+//     }
+
+//     if(bad===0 && (backlog===0 || backlog===null)){
+//         html+=`<div class="bg-green-50 dark:bg-green-900/20 border border-green-200 dark:border-green-800 rounded-xl p-6 text-center">
+//             <div class="text-green-800 dark:text-green-300 font-semibold text-lg">🎉 数据库健康</div>
+//             <div class="text-green-600 dark:text-green-400 text-sm mt-1">所有资产记录都指向真实存在的文件。</div>
+//         </div>`;
+//     }
+//     c.innerHTML=html;
+// }
 
 /* ============ 图像查看器 ============ */
 let viewerItems=[], viewerIndex=0, vScale=1, vRot=0, vTx=0, vTy=0;
@@ -740,5 +830,130 @@ document.addEventListener('keydown',function(e){
 initTheme();
 switchTab('search');
 </script>
+<!-- === 对账报告独立修复补丁（放在 </body> 之前） === -->
+<script>
+    (function() {
+      var API_BASE = window.API_BASE || window.location.origin;
+    
+      // 1. 覆盖旧的 loadReconcile，增加「容器自动创建」容错
+      window.loadReconcile = async function() {
+        var c = document.getElementById('reconcile-report');
+        
+        // 🛡️ 容错：如果 HTML 里漏写了容器，自动寻找面板并创建
+        if (!c) {
+          var btns = document.querySelectorAll('button');
+          var panel = null;
+          for (var b of btns) {
+            if (b.textContent.includes('生成对账报告') || b.getAttribute('onclick')?.includes('loadReconcile')) {
+              panel = b.closest('[id^="panel-"]') || b.parentElement.parentElement;
+              break;
+            }
+          }
+          if (panel) {
+            c = document.createElement('div');
+            c.id = 'reconcile-report';
+            c.className = 'mt-6 space-y-6';
+            panel.appendChild(c);
+            console.log('[reconcile] 自动创建了 reconcile-report 容器');
+          } else {
+            alert('页面结构异常：找不到对账报告面板');
+            return;
+          }
+        }
+    
+        var hint = document.getElementById('reconcile-hint');
+        var btn = document.querySelector('button[onclick*="loadReconcile"], #btn-reconcile');
+        var cb = document.getElementById('reconcile-coverage');
+        var cov = !!(cb && cb.checked);
+        var t0 = Date.now();
+    
+        c.innerHTML = '<div class="text-center py-12 text-slate-500">' 
+          + (cov ? '正在全盘扫描，可能需要数分钟…' : '正在核验数据库…') + '</div>';
+        if (hint) hint.textContent = cov ? '扫描中，请勿重复点击…' : '核验中…';
+        if (btn) btn.disabled = true;
+    
+        try {
+          var url = API_BASE + '/api/admin/reconcile?mode=' + (cov ? 'coverage' : 'health');
+          var res = await fetch(url);
+          if (!res.ok) {
+            var e = await res.json().catch(function () { return {}; });
+            throw new Error('HTTP ' + res.status + ': ' + JSON.stringify(e.detail || e));
+          }
+          var data = await res.json();
+          window.renderReconcileReport(data);
+          if (hint) hint.textContent = '耗时 ' + ((Date.now() - t0) / 1000).toFixed(1) + 's';
+        } catch (err) {
+          c.innerHTML = '<div class="text-center py-12 text-red-500">生成失败: ' + err.message + '</div>';
+          if (hint) hint.textContent = '失败，详见 Console';
+        } finally {
+          if (btn) btn.disabled = false;
+        }
+      };
+    
+      // 2. 覆盖旧的渲染函数，适配新的 API 结构（含积压目录分布）
+      window.renderReconcileReport = function(data) {
+        var c = document.getElementById('reconcile-report');
+        if (!c) return;
+        var s = data.summary || {};
+        var bad = s.db_missing_file_count || 0;
+        var checked = !!s.coverage_checked;
+        var backlog = checked ? (s.fs_orphan_count || 0) : null;
+    
+        var html = '<div class="grid grid-cols-1 md:grid-cols-4 gap-6">'
+          + _rcCard(s.total_db_assets, 'DB 资产总数', '')
+          + _rcCard(s.n_db_existing != null ? s.n_db_existing : '-', '文件真实存在', 'text-green-600')
+          + _rcCard(bad, '🔴 数据不一致', bad > 0 ? 'text-red-600' : 'text-green-600')
+          + _rcCard(backlog === null ? '未检查' : backlog, '🟡 待入库积压', 
+              backlog === null ? 'text-slate-400' : (backlog > 0 ? 'text-amber-600' : 'text-green-600'))
+          + '</div>';
+    
+        if (backlog !== null && backlog > 0) {
+          html += '<div class="bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 rounded-xl p-4 text-sm text-amber-800 dark:text-amber-300">'
+            + 'ℹ️ ' + backlog + ' 个文件尚未入库，这是<b>待办积压</b>，不是数据错误。'
+            + (s.fs_orphan_truncated ? ' 响应仅展示前 ' + (data.fs_orphan || []).length 
+                + ' 条，全量请用 CLI 导出 CSV。' : '') + '</div>';
+    
+          var byDir = data.fs_orphan_by_dir || [];
+          if (byDir.length) {
+            html += '<div class="bg-white dark:bg-slate-800 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700 overflow-hidden">'
+              + '<div class="px-6 py-3 border-b border-slate-200 dark:border-slate-700 font-semibold text-sm">📂 积压目录分布</div>'
+              + '<table class="min-w-full divide-y divide-slate-200 dark:divide-slate-700"><tbody class="divide-y divide-slate-200 dark:divide-slate-700">';
+            for (var j = 0; j < Math.min(byDir.length, 20); j++) {
+              html += '<tr><td class="px-6 py-2 text-sm font-mono break-all">' + byDir[j].dir + '</td>'
+                + '<td class="px-6 py-2 text-sm text-right font-medium text-amber-600">' + byDir[j].count + '</td></tr>';
+            }
+            html += '</tbody></table></div>';
+          }
+        }
+    
+        if (bad > 0) {
+          html += '<div class="bg-white dark:bg-slate-800 rounded-xl shadow-sm border border-red-300 dark:border-red-800 overflow-hidden">'
+            + '<div class="px-6 py-3 bg-red-50 dark:bg-red-900/20 font-semibold text-sm text-red-800 dark:text-red-300">⚠️ 文件不可达</div>'
+            + '<table class="min-w-full"><tbody>';
+          var miss = data.db_missing_file || [];
+          for (var k = 0; k < Math.min(miss.length, 10); k++) {
+            html += '<tr><td class="px-6 py-2 text-sm font-mono">' + miss[k].asset_id.substring(0, 8) + '...</td>'
+              + '<td class="px-6 py-2 text-sm break-all">' + miss[k].file_path + '</td></tr>';
+          }
+          html += '</tbody></table></div>';
+        }
+    
+        if (bad === 0 && (backlog === 0 || backlog === null)) {
+          html += '<div class="bg-green-50 dark:bg-green-900/20 border border-green-200 dark:border-green-800 rounded-xl p-6 text-center">'
+            + '<div class="text-green-800 dark:text-green-300 font-semibold text-lg">🎉 数据库健康</div>'
+            + '<div class="text-green-600 dark:text-green-400 text-sm mt-1">所有资产记录都指向真实存在的文件。</div></div>';
+        }
+        c.innerHTML = html;
+      };
+    
+      function _rcCard(v, label, cls) {
+        return '<div class="bg-white dark:bg-slate-800 p-6 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700 text-center">'
+          + '<div class="text-3xl font-bold ' + (cls || '') + '">' + v + '</div>'
+          + '<div class="text-sm text-slate-500 dark:text-slate-400 mt-1">' + label + '</div></div>';
+      }
+      
+      console.log('[reconcile] 独立补丁已加载，容器自动容错已启用');
+    })();
+    </script>
 </body>
 </html>
