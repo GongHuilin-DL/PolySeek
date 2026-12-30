@@ -51,7 +51,7 @@ class SearchRequest(BaseModel):
     face_granularity: Literal["face", "asset"] = "asset"   # 粒度 A/B，第 3 步实装
     fusion: FusionSpec = Field(default_factory=FusionSpec)
     # top_k: int = Field(default=50, ge=1, le=500)           # 最终返回数（≈ ES size）
-    top_k: int = Field(20, ge=1, le=5000)
+    top_k: int = Field(20, ge=1, le=10000)   # 管理面板召回上限最高 10000
     fold: FoldSpec = Field(default_factory=FoldSpec)
     per_asset_limit: int = Field(default=1, ge=0)          # 0 = 不限
 

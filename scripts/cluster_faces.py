@@ -11,14 +11,21 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import argparse
 
+from app.core import graceful_exit as graceful
 from app.core.face_cluster import cluster_faces, save_clusters, get_person_stats
 
 
 def main():
+    with graceful.script_guard():
+        _run()
+
+
+def _run():
     ap = argparse.ArgumentParser()
     ap.add_argument("--eps", type=float, default=0.6, help="DBSCAN 邻域半径 (cosine 距离)")
     ap.add_argument("--min-samples", type=int, default=2, help="最小样本数")
     ap.add_argument("--metric", choices=["cosine", "euclidean"], default="cosine", help="距离度量")
+    ap.add_argument("--batch", type=int, default=500, help="LanceDB person_id 分块回写大小")
     args = ap.parse_args()
     
     print("=" * 60)
@@ -37,7 +44,7 @@ def main():
         return
     
     # 2. 保存结果
-    save_clusters(face_to_person)
+    save_clusters(face_to_person, batch=args.batch)
     
     # 3. 统计信息
     stats = get_person_stats()

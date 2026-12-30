@@ -53,6 +53,7 @@ call :log "SWEEP START node=%NODE_ID% data=%DATA_DIR%"
 REM ---- 0. 隔离验证 ----
 call :step "0/8 隔离验证"
 python scripts\show_settings.py >> "%LOG%" 2>&1
+if errorlevel 130 set "STOPCODE=%ERRORLEVEL%" & goto :interrupt
 python -c "from app.core.config import settings;import sys;sys.exit(0 if str(settings.data_dir).replace('\\','/')=='%DATA_DIR:/=%' else 1)"
 if errorlevel 1 (
   call :log "[FATAL] MS_DATA_DIR 未生效，终止"
@@ -62,19 +63,24 @@ if errorlevel 1 (
 REM ---- 1. 建表/触发器（幂等） ----
 call :step "1/8 建表与触发器"
 python scripts\init_db.py >> "%LOG%" 2>&1
+if errorlevel 130 set "STOPCODE=%ERRORLEVEL%" & goto :interrupt
 
 REM ---- 2. 投影对齐（修 watcher/历史漂移） ----
 call :step "2/8 投影对齐"
-python scripts\resync_projection.py --apply >> "%LOG%" 2>&1
+python scripts\resync_projection.py --apply --no-optimize >> "%LOG%" 2>&1
+if errorlevel 130 set "STOPCODE=%ERRORLEVEL%" & goto :interrupt
 
 REM ---- 3. 补扫入库（含目录符号链接；兜住丢事件） ----
 call :step "3/8 补扫入库"
-python scripts\ingest_all.py "%SAMPLES%" --tags %NODE_ID% --faces --faces-video >> "%LOG%" 2>&1
+python scripts\ingest_all.py "%SAMPLES%" --tags %NODE_ID% --faces --faces-video --batch 16 --no-optimize --optimize-min-interval 1800 >> "%LOG%" 2>&1
+if errorlevel 130 set "STOPCODE=%ERRORLEVEL%" & goto :interrupt
 
 REM ---- 4. 人脸增量 + 聚类 ----
 call :step "4/8 人脸入库与聚类"
-python scripts\ingest_faces.py "%SAMPLES%" --video >> "%LOG%" 2>&1
-python scripts\cluster_faces.py --eps 0.6 --min-samples 2 --metric cosine >> "%LOG%" 2>&1
+python scripts\ingest_faces.py "%SAMPLES%" --video --batch 16 --optimize-min-interval 1800 >> "%LOG%" 2>&1
+if errorlevel 130 set "STOPCODE=%ERRORLEVEL%" & goto :interrupt
+python scripts\cluster_faces.py --eps 0.6 --min-samples 2 --metric cosine --batch 500 >> "%LOG%" 2>&1
+if errorlevel 130 set "STOPCODE=%ERRORLEVEL%" & goto :interrupt
 
 REM ---- 5. VLM 标注（仅缺失；Ollama 不在线则跳过） ----
 call :step "5/8 VLM 标注"
@@ -83,24 +89,32 @@ if errorlevel 1 (
   call :log "  [SKIP] Ollama 未就绪，跳过标注"
 ) else (
   python scripts\annotate_vlm.py --providers ollama --only-missing ^
-      --concurrency 4 --model ollama=qwen2.5vl:7b --cache "%CACHE%" >> "%LOG%" 2>&1
+      --concurrency 4 --model ollama=qwen2.5vl:7b --cache "%CACHE%" --batch-size 1 >> "%LOG%" 2>&1
+if errorlevel 130 set "STOPCODE=%ERRORLEVEL%" & goto :interrupt
   python scripts\annotate_vlm.py --apply --cache "%CACHE%" >> "%LOG%" 2>&1
+if errorlevel 130 set "STOPCODE=%ERRORLEVEL%" & goto :interrupt
 )
 
 REM ---- 6. 批准 AI 建议（触发 is_searchable 置位） ----
 call :step "6/8 批准建议"
-python scripts\approve_all_ai.py >> "%LOG%" 2>&1
+python scripts\approve_all_ai.py --no-optimize --optimize-min-interval 1800 >> "%LOG%" 2>&1
+if errorlevel 130 set "STOPCODE=%ERRORLEVEL%" & goto :interrupt
 
 REM ---- 7. 投影再对齐 + 索引/碎片 + 对账 ----
 call :step "7/8 投影/索引/对账"
-python scripts\resync_projection.py --apply >> "%LOG%" 2>&1
+python scripts\resync_projection.py --apply --no-optimize >> "%LOG%" 2>&1
+if errorlevel 130 set "STOPCODE=%ERRORLEVEL%" & goto :interrupt
 python scripts\rebuild_indexes.py >> "%LOG%" 2>&1
+if errorlevel 130 set "STOPCODE=%ERRORLEVEL%" & goto :interrupt
 python scripts\reconcile.py >> "%LOG%" 2>&1
+if errorlevel 130 set "STOPCODE=%ERRORLEVEL%" & goto :interrupt
 
 REM ---- 8. 体检 ----
 call :step "8/8 全链路体检"
 python scripts\doctor.py >> "%LOG%" 2>&1
+if errorlevel 130 set "STOPCODE=%ERRORLEVEL%" & goto :interrupt
 python scripts\diagnose_coverage.py >> "%LOG%" 2>&1
+if errorlevel 130 set "STOPCODE=%ERRORLEVEL%" & goto :interrupt
 
 call :log "SWEEP DONE"
 echo.
@@ -110,6 +124,12 @@ findstr /C:"assets=" /C:"media_vectors 行数" /C:"被排除" "%LOG%"
 popd
 endlocal
 exit /b 0
+
+:interrupt
+if "%STOPCODE%"=="" set "STOPCODE=130"
+call :log "[SHUTDOWN] 巡检被中断，终止后续步骤 (exit=%STOPCODE%)"
+popd
+endlocal & exit /b %STOPCODE%
 
 :step
 echo [%TIME:~0,8%] %~1

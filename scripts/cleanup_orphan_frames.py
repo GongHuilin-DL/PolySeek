@@ -7,7 +7,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sqlalchemy import select
 from app.infra.db import SessionLocal
 from app.infra.models import Asset
-from app.infra.lancedb_client import connect, ensure_media_table
+from app.infra.lancedb_client import connect, ensure_media_table, sql_lit
 
 
 def main():
@@ -45,7 +45,7 @@ def main():
     
     # 5. 删除孤立数据
     for aid in orphan_ids:
-        tbl.delete(f"asset_id = '{aid}'")
+        tbl.delete(f"asset_id = {sql_lit(aid)}")
         print(f"✓ 已删除 {aid[:8]}...")
     
     print(f"\n✓ 清理完成，LanceDB 剩余 {tbl.count_rows()} 行")

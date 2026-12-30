@@ -16,7 +16,7 @@ from collections import defaultdict
 from sqlalchemy import select
 
 from app.infra.db import SessionLocal
-from app.infra.lancedb_client import connect, ensure_media_table
+from app.infra.lancedb_client import connect, ensure_media_table, sql_lit
 from app.infra.models import AnnotationSuggestion, Asset, AssetTag, Face
 
 
@@ -73,7 +73,7 @@ def main():
             if a is not None:
                 s.delete(a)
             try:
-                tbl.delete(f"asset_id = '{aid}'")
+                tbl.delete(f"asset_id = {sql_lit(aid)}")
             except Exception:
                 pass
         s.commit()

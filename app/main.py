@@ -14,14 +14,15 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from app.core import llm_manager as lm
 from app.core.config import settings
 from app.core.embeddings import SigLIP2Embedder
 from app.core.face_embedder import FaceEmbedder
-from app.core.vlm_backends import build_pool
 from app.core.vlm_worker import start_vlm_worker, stop_vlm_worker
 from app.infra.lancedb_client import (
     LanceVectorIndex, connect, ensure_face_table, ensure_media_table,
 )
+from app.modules.admin.llm_router import router as llm_admin_router
 from app.modules.admin.router import router as admin_router
 from app.modules.assets.repository import hydrate_hits
 from app.modules.assets.router import router as assets_router
@@ -94,7 +95,14 @@ async def lifespan(app: FastAPI):
             buf = io.BytesIO()
             Image.new("RGB", (640, 640), color="red").save(buf, format="JPEG")
             face_embedder.detect_faces(buf.getvalue())
-            print("✅ [Lifespan] 人脸模型预热完成")
+            info = face_embedder.execution_info()
+            sessions = info.get("sessions") or {}
+            ep = next(iter(sessions.values()), None) if sessions else None
+            print(f"✅ [Lifespan] 人脸模型预热完成 | 实际 EP: {ep or '未知'} "
+                  f"| 各模型: {sessions}")
+            if ep and "CUDAExecutionProvider" not in ep and \
+                    getattr(info.get("plan"), "using_gpu", False):
+                print("⚠️ [Lifespan] 计划用 GPU 但 session 落到 CPU，检查 CUDA/cuDNN DLL 版本")
         except Exception as e:
             print(f"⚠️ [Lifespan] 人脸模型预热失败: {e}")
 
@@ -103,10 +111,15 @@ async def lifespan(app: FastAPI):
         start_vlm_worker()
 
     # 5. LLM Pool（两种模式都要：网关的 /smart_search 依赖它）
-    providers = [p.strip() for p in os.getenv("VLM_PROVIDERS", "ollama").split(",") if p.strip()]
+    #    配置页保存的 llm_config.json 优先；未配置时精确沿用旧行为（VLM_PROVIDERS，默认 ollama）
     try:
-        print(f"⏳ [Lifespan] 初始化 LLM Pool: {providers}")
-        app.state.llm_pool = build_pool(providers, concurrency_hint=5)
+        lm.register_provider_specs(lm.load_config().get("provider_specs"))
+        if lm.load_config().get("auto_takeover"):
+            print("⏳ [Lifespan] 自动接管本地 LLM 服务...")
+            print(f"   {lm.auto_takeover_if_enabled()}")
+        sel = lm.effective_selection()
+        print(f"⏳ [Lifespan] 初始化 LLM Pool: {sel['providers']}")
+        app.state.llm_pool = lm.build_configured_pool()
         print("✅ [Lifespan] LLM Pool 就绪")
     except Exception as e:
         print(f"⚠️ [Lifespan] LLM Pool 初始化失败（智能搜索不可用）: {e}")
@@ -120,19 +133,21 @@ async def lifespan(app: FastAPI):
     for rc in remote_clients:
         await rc.aclose()
     if need_local:
-        stop_vlm_worker()
+        await stop_vlm_worker()
     for obj in (embedder, face_embedder):
         if obj is not None and hasattr(obj, "unload"):
             try:
                 obj.unload()
             except Exception:
                 pass
+    lm.shutdown_managed_services()
 
 
 app = FastAPI(title="media-search", version="0.3.0-federated", lifespan=lifespan)
 
 app.include_router(search_router)
 app.include_router(admin_router)
+app.include_router(llm_admin_router)
 app.include_router(assets_router)
 
 app.mount("/static", StaticFiles(directory="static"), name="static")

@@ -26,11 +26,11 @@ from sqlalchemy import or_, select
 from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
 
-from app.core.config import settings
+from app.core import graceful_exit as graceful
 from app.core.fs_walk import MEDIA_EXT, build_watch_roots, canon, scan_tree, wait_stable
 from app.core.ingest import MediaIngestor
 from app.infra.db import SessionLocal
-from app.infra.lancedb_client import ensure_scalar_indexes
+from app.infra.lancedb_client import ensure_scalar_indexes, maybe_optimize as maybe_optimize_tbl
 from app.infra.models import AnnotationSuggestion, Asset
 
 logger = logging.getLogger("watcher")
@@ -207,7 +207,8 @@ class WatchService:
                  rescan_interval=300.0, optimize_interval=1800.0,
                  delete_policy="index_file",
                  rescan_delete=True, rescan_delete_limit=200,
-                 annotator: AnnotationWorker | None = None):
+                 annotator: AnnotationWorker | None = None,
+                 batch_size: int = 1, optimize_min_interval: float = 0):
         self.root = Path(root).resolve()
         self.tbl = media_tbl
         self.ftbl = face_tbl
@@ -225,6 +226,10 @@ class WatchService:
         self.rescan_delete = rescan_delete
         self.rescan_delete_limit = max(0, int(rescan_delete_limit))
         self.annotator = annotator
+        # rescan() 补扫积压的批处理上限（默认 1 = 实时事件逐条，语义不变）
+        self.batch_size = max(1, int(batch_size))
+        self.optimize_min_interval = float(optimize_min_interval)
+        self._deferred: list[tuple[str, str, str | None]] = []
 
         self.ing = MediaIngestor(embedder, media_tbl, fps=fps,
                                  face_embedder=face_embedder, face_tbl=face_tbl,
@@ -330,13 +335,73 @@ class WatchService:
             return
         try:
             ensure_scalar_indexes(self.tbl)
-            self.tbl.optimize()
+            # Q5-B：与 sweep 共用跨进程时间窗判据；min_interval=0 时精确等价于现状
+            n = maybe_optimize_tbl(self.tbl, min_interval=self.optimize_min_interval,
+                                   print_skip=False)
             if self.ftbl is not None:
-                self.ftbl.optimize()
-            logger.info("🧹 索引检查 + 碎片合并完成")
+                n2 = maybe_optimize_tbl(self.ftbl, min_interval=self.optimize_min_interval,
+                                        print_skip=False)
+                n = n or n2
+            logger.info("🧹 索引检查 + 碎片合并完成" if n else "🧹 索引检查完成（optimize 节流跳过）")
         except Exception as e:
             logger.warning(f"optimize 失败: {e}")
         self._last_optimize = time.monotonic()
+
+    # ---------- rescan 补扫聚合（仅 upsert；delete/move/dirchange 永远单条） ----------
+    def _drain_upserts(self, first):
+        """从队列一次性取出连续 upsert 事件，最多 batch_size 条；其它类型暂存延后。"""
+        items = [first]
+        while len(items) < self.batch_size:
+            try:
+                nxt = self.q.get_nowait()
+            except queue.Empty:
+                break
+            if nxt[0] == "upsert":
+                items.append(nxt)
+            else:
+                # 只聚合【连续】upsert；非 upsert 暂存并停止 drain，保持事件顺序语义
+                self._deferred.append(nxt)
+                break
+        return items
+
+    def _handle_batch_upserts(self, items) -> None:
+        """批量路径：逐文件稳定性门禁不变 → ingest_batch → 按 Outcome 记统计/提交标注。"""
+        paths = []
+        for kind, path, _dest in items:
+            p = Path(path)
+            if not p.is_file():
+                continue
+            if not wait_stable(p, stable_for=self.stable_for, timeout=self.stable_timeout):
+                logger.warning(f"  [WAIT] 文件未稳定，跳过: {p.name}")
+                self.stats["skip"] += 1
+                continue
+            paths.append(p)
+        if not paths:
+            return
+        try:
+            outs = self.ing.ingest_batch(
+                paths, tags=self.tags, faces=self.faces, faces_video=self.faces_video,
+                batch_size=self.batch_size)
+        except graceful.ShutdownRequested:
+            raise
+        except Exception as e:
+            # 与 _ingest_chunk 同款错误隔离：降级逐文件 _handle，行为等价
+            logger.warning(f"批量补扫异常，回退逐文件: {type(e).__name__}: {e}")
+            for p in paths:
+                self._handle("upsert", str(p), None)
+            return
+        for p, out in zip(paths, outs):
+            if out.status in ("new", "repair"):
+                self.stats["upsert"] += 1
+                logger.info(f"  [{out.status.upper()}] {p.name} "
+                            f"asset={out.asset_id[:8]} 行={out.n_rows} 人脸={out.n_faces}")
+                if self.annotator and out.media_type == "image":
+                    self.annotator.submit(out.asset_id, str(p.resolve()))
+            elif out.status == "skip":
+                self.stats["skip"] += 1
+            else:
+                self.stats["error"] += 1
+                logger.warning(f"  [{out.status.upper()}] {p.name}: {out.message}")
 
     # ---------- 事件处理 ----------
     def _handle(self, kind: str, path: str, dest: str | None):
@@ -407,14 +472,22 @@ class WatchService:
         self._last_rescan = time.monotonic()
         try:
             while not self._stop.is_set():
+                graceful.checkpoint("watcher:loop")
                 self.handler.poll()
                 try:
-                    kind, path, dest = self.q.get(timeout=0.5)
+                    item = self._deferred.pop(0) if self._deferred else self.q.get(timeout=0.5)
                 except queue.Empty:
-                    pass
-                else:
+                    item = None
+                if item is not None:
+                    kind, path, dest = item
                     try:
-                        self._handle(kind, path, dest)
+                        if (kind == "upsert" and self.batch_size > 1
+                                and not self._deferred):
+                            self._handle_batch_upserts(self._drain_upserts(item))
+                        else:
+                            self._handle(kind, path, dest)
+                    except graceful.ShutdownRequested:
+                        raise
                     except Exception as e:
                         self.stats["error"] += 1
                         logger.error(f"处理异常 [{kind}] {path}: {type(e).__name__}: {e}")
@@ -426,8 +499,9 @@ class WatchService:
                         logger.error(f"补扫失败（不影响监听）: {type(e).__name__}: {e}")
                         self._last_rescan = time.monotonic()
                 self.maybe_optimize()
-        except KeyboardInterrupt:
-            logger.info("🛑 收到中断")
+        except (KeyboardInterrupt, graceful.ShutdownRequested):
+            logger.info("🛑 收到中断，正在安全停止")
+            raise        # 交给 script_guard 统一执行收尾与退出码（L1）
         finally:
             self.stop()
 

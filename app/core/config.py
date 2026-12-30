@@ -44,7 +44,9 @@ class Settings(BaseSettings):
 
     # ---------- 检索编排 ----------
     t_cluster_seconds: float = 30.0
-    top_k_per_channel: int = 2000
+    # 每通道召回上限（不是每次都取满）：需 ≥ UI 最大召回 10000，
+    # 否则 4 通道最多约 8000 条唯一结果，10000 挡位形同虚设
+    top_k_per_channel: int = 10000
     top_k_final: int = 50
 
     # ---------- 人脸 ----------

@@ -19,15 +19,37 @@ def main():
     #     except Exception as e:
     #         print(f"  [缺失] {m} ({type(e).__name__})")
 
-    for m in ("numpy", "sqlalchemy", "pydantic", "pydantic_settings", "fastapi", "httpx",
+    try:
+        import numpy as np
+        _ = np.arange(6).reshape(2, 3).sum()
+        print(f"  [OK] numpy C-ext 运算正常 {np.__version__}")
+    except Exception as e:
+        print(f"  [损坏] numpy C-ext: {type(e).__name__}: {e}")
+    for m in ("sqlalchemy", "pydantic", "pydantic_settings", "fastapi", "httpx",
               "pytest", "lancedb", "pyarrow", "torch", "transformers", "PIL", "imagehash",
-              "insightface", "onnxruntime", "cv2"):
+              "insightface", "onnxruntime", "cv2", "onnx"):
         try:
-            import numpy as np
-            _ = np.arange(6).reshape(2, 3).sum()
-            print(f"  [OK] numpy C-ext 运算正常 {np.__version__}")
+            mod = importlib.import_module(m)
+            print(f"  [OK] {m} {getattr(mod, '__version__', getattr(mod, 'VERSION', '?'))}")
         except Exception as e:
-            print(f"  [损坏] numpy C-ext: {type(e).__name__}: {e}")
+            print(f"  [缺失] {m} ({type(e).__name__})")
+
+    print("== ONNX Runtime / 人脸后端 ==")
+    try:
+        from app.core.ort_runtime import register_dll_dirs, resolve_providers
+        dirs = register_dll_dirs()
+        if dirs:
+            print("  已注册 DLL 目录:", ", ".join(dirs))
+        plan = resolve_providers("auto")
+        print("  可用 EP:", ", ".join(plan.available_providers) or "(未知)")
+        print("  选择:", plan.reason)
+        print("  face_ctx_id 应为:", plan.ctx_id,
+              "| provider_options:", plan.provider_options)
+        if not plan.using_gpu:
+            print("  [行动] 若要 GPU 推理：确认装的是 onnxruntime-gpu（与 CUDA/cuDNN 版本匹配），"
+                  "必要时设 MS_ORT_DLL_DIRS 指向 cudnn/cublas 所在 bin 目录")
+    except Exception as e:
+        print("  [错误]", type(e).__name__, e)
 
     from app.core.config import settings
     print("== 配置 ==")
