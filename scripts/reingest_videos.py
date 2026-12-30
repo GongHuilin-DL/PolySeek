@@ -15,7 +15,7 @@ from app.core.config import settings
 from app.core.embeddings import SigLIP2Embedder
 from app.core.scene_detector import detect_scenes
 from app.infra.db import SessionLocal
-from app.infra.lancedb_client import connect, ensure_media_table
+from app.infra.lancedb_client import connect, ensure_media_table, sql_lit
 from app.infra.models import Asset, AssetTag, Tag
 
 
@@ -43,7 +43,7 @@ def process_video(asset: Asset, embedder: SigLIP2Embedder, tbl, target_fps: floa
 
     # 3. 删除旧的视频帧
     try:
-        tbl.delete(f"asset_id = '{asset.asset_id}'")
+        tbl.delete(f"asset_id = {sql_lit(asset.asset_id)}")
         print(f"  已删除旧帧")
     except Exception:
         pass  # 可能本来就没有

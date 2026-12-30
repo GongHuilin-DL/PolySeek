@@ -1,0 +1,56 @@
+{
+  "args": {
+    "backend": "all",
+    "n": 30000,
+    "d": 768,
+    "queries": 16,
+    "topk": 50,
+    "batchsize": 8,
+    "chunk_rows": 8192,
+    "gpu_ratio": 0.7,
+    "gpu_dtype": "fp32",
+    "prefilter_ratio": 1.0,
+    "workers": 2,
+    "repeat": 1,
+    "quick": true,
+    "json": "/data/workspace/similarity_bench_quick.json"
+  },
+  "results": {
+    "逐行一对一（形状对照）": {
+      "p50_ms": 34.58,
+      "p95_ms": 34.58,
+      "queries_per_s": 462.8,
+      "recall@k": 1.0
+    },
+    "批量 GEMM bs=1": {
+      "p50_ms": 30.19,
+      "p95_ms": 30.19,
+      "queries_per_s": 529.9,
+      "recall@k": 1.0
+    },
+    "批量 GEMM bs=8": {
+      "p50_ms": 14.87,
+      "p95_ms": 14.87,
+      "queries_per_s": 1075.9,
+      "recall@k": 1.0
+    },
+    "批量 GEMM bs=16": {
+      "p50_ms": 10.15,
+      "p95_ms": 10.15,
+      "queries_per_s": 1576.5,
+      "recall@k": 1.0
+    },
+    "分片 GEMM chunk=8192 workers=2": {
+      "p50_ms": 51.84,
+      "p95_ms": 51.84,
+      "queries_per_s": 308.7,
+      "recall@k": 1.0
+    },
+    "hybrid ratio=0.7": {
+      "p50_ms": 15.57,
+      "p95_ms": 15.57,
+      "queries_per_s": 1027.7,
+      "recall@k": 1.0
+    }
+  }
+}

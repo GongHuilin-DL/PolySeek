@@ -22,6 +22,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from app.core import graceful_exit as graceful
 from app.core.config import settings
 from app.core.embeddings import SigLIP2Embedder
 from app.core.fs_walk import build_watch_roots
@@ -30,6 +31,11 @@ from app.infra.lancedb_client import connect, ensure_face_table, ensure_media_ta
 
 
 def main():
+    with graceful.script_guard(note_fn=lambda: "下次启动自动续跑"):
+        _run()
+
+
+def _run():
     ap = argparse.ArgumentParser()
     ap.add_argument("watch_dir", type=Path, nargs="?", default=None)
     ap.add_argument("--debounce", type=float, default=2.0, help="事件防抖秒数")
@@ -55,6 +61,11 @@ def main():
     ap.add_argument("--annotate", action="store_true", help="入库后异步 VLM 标注")
     ap.add_argument("--auto-approve", action="store_true", help="标注后自动批准")
     ap.add_argument("--providers", default="ollama")
+    # 已确认：watcher 只开 rescan() 补扫聚合，实时事件默认仍逐条（默认 1）
+    ap.add_argument("--batch", "-b", type=int, default=1,
+                    help="rescan 补扫聚合的批量上限；1=实时事件逐条（默认）")
+    ap.add_argument("--optimize-min-interval", type=float, default=0,
+                    help="Q5-B 跨进程 optimize 时间窗秒数，0=现状")
     # ap.add_argument("--max-side", type=int, default=768)
     ap.add_argument("--max-side", type=int, default=1024)
     args = ap.parse_args()
@@ -128,7 +139,9 @@ def main():
                        delete_policy=args.delete_policy,
                        rescan_delete=not args.no_rescan_delete,
                        rescan_delete_limit=args.rescan_delete_limit,
-                       annotator=annotator)
+                       annotator=annotator,
+                       batch_size=args.batch,
+                       optimize_min_interval=args.optimize_min_interval)
     svc.run()
 
 

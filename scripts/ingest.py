@@ -19,6 +19,7 @@ import imagehash
 from PIL import Image
 from sqlalchemy import select
 
+from app.core import graceful_exit as graceful
 from app.core.config import settings
 from app.core.embeddings import SigLIP2Embedder
 from app.infra.db import SessionLocal
@@ -63,77 +64,12 @@ def _row(a: Asset, vec, tags: list) -> dict:
             "has_mosaic": a.has_mosaic, "is_searchable": a.is_searchable}
 
 
-# 在 process_video() 函数中添加场景检测逻辑
-
-def process_video(asset_id: str, video_path: Path, node_id: str):
-    """处理视频文件：抽帧 + 场景检测 + 嵌入。"""
-    from app.core.embeddings import SigLIP2Embedder
-    from app.core.scene_detector import detect_scenes, get_frame_timestamps
-    from app.infra.lancedb_client import ensure_media_table, upsert_rows
-    import cv2
-    
-    # 1. 检测场景边界
-    scenes = detect_scenes(video_path)
-    print(f"  检测到 {len(scenes)} 个场景")
-    
-    # 2. 获取抽帧时间点
-    timestamps = get_frame_timestamps(video_path, fps=1.0)
-    print(f"  抽取 {len(timestamps)} 帧")
-    
-    # 3. 打开视频，逐帧处理
-    cap = cv2.VideoCapture(str(video_path))
-    video_fps = cap.get(cv2.CAP_PROP_FPS)
-    
-    embedder = SigLIP2Embedder()
-    rows = []
-    
-    for ts in timestamps:
-        # 跳转到指定时间点
-        frame_idx = int(ts * video_fps)
-        cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
-        ret, frame = cap.read()
-        
-        if not ret:
-            continue
-        
-        # 转换为 PIL Image
-        frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        img = Image.fromarray(frame_rgb)
-        
-        # 计算向量
-        vec = embedder.embed_image(img)
-        
-        # 确定该帧属于哪个场景
-        scene_id = None
-        for scene_start, scene_end, sid in scenes:
-            if scene_start <= ts < scene_end:
-                scene_id = sid
-                break
-        
-        # 构建行数据
-        vector_id = f"{asset_id}:{frame_idx}"
-        rows.append({
-            "vector_id": vector_id,
-            "asset_id": asset_id,
-            "node_id": node_id,
-            "media_type": "video",
-            "vector": vec,
-            "model_version": embedder.model_version,
-            "timestamp": ts,
-            "scene_id": scene_id,  # 场景 ID
-            "frame_index": frame_idx,
-        })
-    
-    cap.release()
-    
-    # 4. 写入 LanceDB
-    db = connect()
-    tbl = ensure_media_table(db)
-    upsert_rows(tbl, rows)
-    
-    print(f"  写入 {len(rows)} 帧到 LanceDB")
-
 def main():
+    with graceful.script_guard():
+        _run()
+
+
+def _run():
     ap = argparse.ArgumentParser()
     ap.add_argument("src", type=Path)
     ap.add_argument("--tags", default="")
@@ -157,10 +93,15 @@ def main():
 
     with SessionLocal() as s:
         for p in files:
+            graceful.checkpoint("ingest:file")
             path = p.resolve().as_posix()
-            h = sha256(p)
-            a = s.execute(select(Asset).where((Asset.file_hash == h) | (Asset.file_path == path))
-                          ).scalars().first()
+            # 与 MediaIngestor 同款幂等快速路径：路径命中且版本有效时不必重读整个文件算 sha256
+            h = None
+            a = s.execute(select(Asset).where(Asset.file_path == path)).scalars().first()
+            if a is None or a.embedding_model_version != settings.model_version or args.force:
+                h = sha256(p)
+                a = s.execute(select(Asset).where(
+                    (Asset.file_hash == h) | (Asset.file_path == path))).scalars().first()
 
             if a is not None and a.embedding_model_version == settings.model_version and not args.force:
                 n_skip += 1

@@ -6,7 +6,7 @@
 - 图片不折叠，matched_segment_count 恒 1
 后端无关：LanceDB / 未来 pgvector 复用同一份代码。
 """
-from app.modules.search.ports import ChannelResult, FoldedHit, Segment, VectorHit
+from app.modules.search.ports import ChannelResult, FoldedHit, Segment
 
 
 def _cluster(frames: list, t_cluster: float, use_scene: bool) -> list:

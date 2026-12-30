@@ -16,4 +16,16 @@ def test_three_way_diff():
 
 def test_empty_inputs():
     r = reconcile([], set())
-    assert r == {"db_missing_file": [], "fs_orphan": [], "islands": []}
+    # reconcile 现返回 9 个键（含 *_count / *_truncated / *_by_dir / *_by_ext 聚合），
+    # 这里做子集断言，避免把陈旧的完整字典断言当成实现缺陷。
+    assert r["db_missing_file"] == []
+    assert r["fs_orphan"] == []
+    assert r["islands"] == []
+    assert r["fs_orphan_count"] == 0
+    assert r["islands_count"] == 0
+    assert r["fs_orphan_truncated"] is False
+    assert r["islands_truncated"] is False
+    for key in ("db_missing_file", "fs_orphan", "fs_orphan_count", "fs_orphan_truncated",
+                "fs_orphan_by_dir", "fs_orphan_by_ext", "islands", "islands_count",
+                "islands_truncated"):
+        assert key in r

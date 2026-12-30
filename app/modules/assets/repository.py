@@ -22,12 +22,18 @@ def hydrate_hits(fused, segments_by_asset=None, browse=False, face_catalog=None)
     ids = list({f.asset_id for f in fused})
     if not ids:
         return []
+    # 分块 IN：召回上限已放宽到 10000，一次 IN 会撞 SQLite 变量上限（旧版 999）
+    # 且 20 万资产库上极慢。分块只读，不改变水合结果（items 仍按 fused 顺序）。
+    assets: dict = {}
+    tagrows: list = []
     with SessionLocal() as s:
-        assets = {a.asset_id: a for a in
-                  s.execute(select(Asset).where(Asset.asset_id.in_(ids))).scalars()}
-        tagrows = s.execute(select(AssetTag.asset_id, Tag.name)
-                            .join(Tag, Tag.tag_id == AssetTag.tag_id)
-                            .where(AssetTag.asset_id.in_(ids))).all()
+        for i in range(0, len(ids), 500):
+            part = ids[i:i + 500]
+            for a in s.execute(select(Asset).where(Asset.asset_id.in_(part))).scalars():
+                assets[a.asset_id] = a
+            tagrows += s.execute(select(AssetTag.asset_id, Tag.name)
+                                 .join(Tag, Tag.tag_id == AssetTag.tag_id)
+                                 .where(AssetTag.asset_id.in_(part))).all()
     tags: dict = {}
     for aid, name in tagrows:
         tags.setdefault(aid, []).append(name)
