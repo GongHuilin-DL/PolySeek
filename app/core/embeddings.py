@@ -107,6 +107,30 @@ class SigLIP2Embedder:
         return self._tokenizer([text.lower()], padding="max_length", max_length=64,
                                truncation=True, return_tensors="pt")
 
+    # ---------- 批量推理内部实现（不带锁，调用方持有 self._lock）----------
+    def _image_inputs_batch(self, imgs: list) -> dict:
+        """与 _image_inputs 同一套 processor / dtype 规则，仅把单图换成图列表。"""
+        if self._processor is not None:
+            inputs = self._processor(images=imgs, return_tensors="pt")
+        else:
+            inputs = self._image_processor(images=imgs, return_tensors="pt")
+        return {k: (v.to(self.device, dtype=self.dtype) if v.is_floating_point()
+                    else v.to(self.device)) for k, v in inputs.items()}
+
+    def _embed_one_unlocked(self, data: bytes) -> np.ndarray:
+        """与改造前 embed_image_bytes 的锁内代码逐字等价，抽出供批量降级复用（防死锁）。"""
+        img = Image.open(io.BytesIO(data)).convert("RGB")
+        inputs = self._image_inputs(img)
+        with self._t.inference_mode():
+            feats = self._model.get_image_features(**inputs)
+        return self._norm(feats)[0]
+
+    def _embed_batch_unlocked(self, imgs: list) -> np.ndarray:
+        inputs = self._image_inputs_batch(imgs)
+        with self._t.inference_mode():
+            feats = self._model.get_image_features(**inputs)
+        return self._norm(feats)
+
     # ---------- 对外 API ----------
     def embed_image(self, path) -> np.ndarray:
         return self.embed_image_bytes(Path(path).read_bytes())
@@ -114,11 +138,43 @@ class SigLIP2Embedder:
     def embed_image_bytes(self, data: bytes) -> np.ndarray:
         with self._lock:
             self._load()
-            img = Image.open(io.BytesIO(data)).convert("RGB")
-            inputs = self._image_inputs(img)
-            with self._t.inference_mode():
-                feats = self._model.get_image_features(**inputs)
-            return self._norm(feats)[0]
+            return self._embed_one_unlocked(data)
+
+    def embed_images_bytes(self, data_list: list[bytes], *, verify: bool = True,
+                           epsilon: float = 1e-5) -> np.ndarray:
+        """批量 GPU/CPU 推理，返回 [N, dim] 的 L2 归一化 float32（与逐样本同口径）。
+
+        * 整批只获取一次推理锁、只调用一次 get_image_features；
+        * 首块做「批量 vs 逐样本」max|Δ| 校验（epsilon 默认 1e-5，已确认）；
+          超阈值或批量失败 → 自动降级为逐样本推理并置 _batch_usable=False，后续批次直接降级；
+        * 校验只作用于本次新入库文件：已入库资产一律跳过、绝不重算，既有向量数值不变。
+        """
+        if not data_list:
+            return np.empty((0, 0), dtype=np.float32)
+        imgs = [Image.open(io.BytesIO(d)).convert("RGB") for d in data_list]
+        if not hasattr(self, "_batch_verified"):
+            self._batch_verified = False
+            self._batch_usable = True
+        with self._lock:
+            self._load()
+            if not self._batch_usable:
+                return np.stack([self._embed_one_unlocked(d) for d in data_list])
+            try:
+                out = self._embed_batch_unlocked(imgs)
+            except Exception as e:
+                print(f"[embedder] 批量推理失败，降级逐样本: {type(e).__name__}: {e}")
+                self._batch_usable = False
+                return np.stack([self._embed_one_unlocked(d) for d in data_list])
+            if verify and not self._batch_verified:
+                ref = np.stack([self._embed_one_unlocked(d) for d in data_list])
+                delta = float(np.max(np.abs(out - ref))) if out.shape == ref.shape else float("inf")
+                self._batch_verified = True
+                if delta > epsilon:
+                    print(f"[embedder] 批量差异 {delta:.3g} > {epsilon:.3g}，降级逐样本推理")
+                    self._batch_usable = False
+                    return ref
+                print(f"[embedder] 批量等价性校验通过 max|Δ|={delta:.3g} <= {epsilon:.3g}")
+        return out
 
     def embed_text(self, text: str) -> np.ndarray:
         with self._lock:

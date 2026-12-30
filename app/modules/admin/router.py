@@ -31,7 +31,7 @@ from app.infra.models import AnnotationSuggestion, Asset, AssetTag, Face, Tag
 from app.modules.admin.reconcile import (
     build_fs_universe, build_summary, reconcile,
 )
-from app.modules.admin.service import DELETE_POLICIES, delete_asset
+from app.modules.admin.service import delete_asset
 from app.modules.annotation.service import AnnotationService, build_index_propagator
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])

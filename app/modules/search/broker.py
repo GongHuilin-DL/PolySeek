@@ -93,23 +93,31 @@ class Broker:
                 t.cancel()
             raise
 
+        browse = bool(partials) and all(p.browse for p in partials)
         merged = self._merge(partials, req.per_asset_limit,
-                             req.fusion.rrf_k, settings.federated_rrf)
+                             req.fusion.rrf_k, settings.federated_rrf,
+                             browse=browse)
 
         # 所有节点都报"客户端输入错误"且无结果 → 抛回 400，而不是假装搜到 0 条
         if not merged and partials and all(p.client_error for p in partials):
             ce = partials[0].client_error or {}
-            if ce.get("code") == "invalid_face":
+            code = ce.get("code")
+            if code == "invalid_face":
                 raise NoFaceDetectedError(ce.get("detail") or "查询图中未检测到人脸")
+            if code == "invalid_image":
+                raise InvalidImageError(ce.get("detail") or "查询图片非法")
+            if code == "channel_not_ready":
+                raise ChannelNotReadyError(ce.get("channel") or "unknown",
+                                           int(ce.get("available_in_step") or 0))
 
-        browse = bool(partials) and all(p.browse for p in partials)
         filter_sql = next((p.filter_sql for p in partials if p.filter_sql), "")
         yield ("done", {"items": merged, "browse": browse, "filter_sql": filter_sql})
 
     # ---------- 融合 ----------
     @staticmethod
     def _merge(partials: list[NodeResult], per_asset_limit: int,
-               rrf_k: int = 60, federated_rrf: bool = False) -> list:
+               rrf_k: int = 60, federated_rrf: bool = False,
+               browse: bool = False) -> list:
         rows: list[dict] = []
         multi = len(partials) > 1
         for p in partials:
@@ -124,10 +132,17 @@ class Broker:
                     d["rrf_score"] = float(d.get("rrf_score", 0.0))
                 rows.append(d)
 
-        # 分数降序；同分按节点内排名、node_id 稳定 tie-break
-        rows.sort(key=lambda d: (-float(d.get("rrf_score", 0.0)),
-                                 int(d.get("node_rank", 1)),
-                                 str(d.get("node_id", ""))))
+        if browse:
+            # 浏览模式没有相关性分数：与水合层一致按入库时间倒序，
+            # 否则 rrf_score 会把 hydrate_hits 已排好的 recency 顺序重新打乱。
+            rows.sort(key=lambda d: (str(d.get("created_at") or ""),
+                                     str(d.get("asset_id") or ""),
+                                     str(d.get("node_id") or "")), reverse=True)
+        else:
+            # 分数降序；同分按节点内排名、node_id 稳定 tie-break
+            rows.sort(key=lambda d: (-float(d.get("rrf_score", 0.0)),
+                                     int(d.get("node_rank", 1)),
+                                     str(d.get("node_id", ""))))
 
         if per_asset_limit:
             seen: dict = {}

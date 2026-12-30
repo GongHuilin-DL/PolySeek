@@ -15,15 +15,28 @@ import argparse
 from collections import defaultdict
 from sqlalchemy import select
 
+from app.core import graceful_exit as graceful
 from app.infra.db import SessionLocal
-from app.infra.lancedb_client import connect, ensure_media_table, upsert_rows
+from app.infra.lancedb_client import (
+    _sql_str_list, connect, ensure_media_table, maybe_optimize as maybe_optimize_tbl,
+    upsert_rows,
+)
 from app.infra.models import Asset, AssetTag, Tag
 
 
 def main():
+    with graceful.script_guard():
+        _run()
+
+
+def _run():
     ap = argparse.ArgumentParser()
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--batch", type=int, default=500)
+    # A：巡检链路可显式跳过本脚本的 optimize，由收尾点统一整理（默认 False=现状）
+    ap.add_argument("--no-optimize", action="store_true")
+    ap.add_argument("--optimize-min-interval", type=float, default=0,
+                    help="Q5-B 跨进程 optimize 时间窗秒数，0=现状")
     args = ap.parse_args()
 
     tbl = ensure_media_table(connect())
@@ -36,10 +49,13 @@ def main():
     for aid, name in tagrows:
         tags[aid].append(name)
 
-    rows = tbl.to_lance().to_table().to_pylist()
+    # Q3：漂移检测只读标量列（含向量列的全表读入不再发生）
+    rows = tbl.to_lance().to_table(columns=[
+        "vector_id", "asset_id", "tags", "duration", "has_mosaic",
+        "is_searchable"]).to_pylist()
     print(f"LanceDB 行数: {len(rows)} | SQLite 资产数: {len(assets)}")
 
-    drift, orphan_ids, fixed = [], set(), []
+    drift, orphan_ids, fixed_ids, want_map = [], set(), [], {}
     for r in rows:
         a = assets.get(r["asset_id"])
         if a is None:
@@ -59,8 +75,8 @@ def main():
         }
         if want != cur:
             drift.append((r["asset_id"], cur["is_searchable"], want["is_searchable"]))
-            r.update(want)
-            fixed.append(r)
+            fixed_ids.append(r["vector_id"])
+            want_map[r["vector_id"]] = want
 
     print(f"\n投影漂移行数: {len(drift)}")
     agg = defaultdict(int)
@@ -82,16 +98,31 @@ def main():
         print("\n（预览模式，加 --apply 执行修复）")
         return
 
-    if fixed:
-        for i in range(0, len(fixed), args.batch):
-            upsert_rows(tbl, fixed[i:i + args.batch])
-        print(f"\n✓ 已回写 {len(fixed)} 行")
-    try:
-        tbl.optimize()
-    except Exception:
-        pass
+    if fixed_ids:
+        n = 0
+        for i in range(0, len(fixed_ids), args.batch):
+            graceful.checkpoint("resync_projection:chunk")
+            part = fixed_ids[i:i + args.batch]
+            full = tbl.to_lance().to_table(
+                filter=f"vector_id IN ({_sql_str_list(part)})").to_pylist()
+            for r in full:
+                want = want_map.get(r["vector_id"])
+                if want is not None:
+                    r.update(want)      # 与改造前同一份 want（向量原样回写）
+            if full:
+                upsert_rows(tbl, full)
+                n += len(full)
+        print(f"\n✓ 已回写 {n} 行")
+    if not args.no_optimize:
+        try:
+            maybe_optimize_tbl(tbl, min_interval=args.optimize_min_interval)
+        except Exception:
+            pass
 
-    df = tbl.to_pandas()
+    # Q3：分布统计只读 2 列，输出口径与 groupby 结果不变
+    import pandas as pd
+    dist = tbl.to_lance().to_table(columns=["media_type", "is_searchable"]).to_pylist()
+    df = pd.DataFrame(dist, columns=["media_type", "is_searchable"])
     print("\n=== 修复后分布 ===")
     print(df.groupby(["media_type", "is_searchable"]).size().to_string())
 

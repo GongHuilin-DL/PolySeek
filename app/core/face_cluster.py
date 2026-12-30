@@ -8,8 +8,9 @@ import numpy as np
 from sklearn.cluster import DBSCAN
 from sqlalchemy import select
 
+from app.core import graceful_exit as graceful
 from app.infra.db import SessionLocal
-from app.infra.lancedb_client import connect, ensure_face_table
+from app.infra.lancedb_client import _sql_str_list, connect, ensure_face_table, upsert_rows
 from app.infra.models import Face
 
 def cluster_faces(
@@ -29,10 +30,13 @@ def cluster_faces(
     
     print(f"从 LanceDB 加载 {row_count} 个人脸嵌入...")
     
-    rows = tbl.to_pandas()
+    # S9：只读必要列，避免把 512 维之外的全表列读进 pandas；行顺序严格保持
+    rows = tbl.to_lance().to_table(columns=["vector_id", "vector"]).to_pylist()
     # 关键：schema 字段名是 vector_id（注释说 = face_id）
-    face_ids = rows["vector_id"].tolist()
-    embeddings = np.array(rows["vector"].tolist())
+    face_ids = [r["vector_id"] for r in rows]
+    embeddings = np.array([r["vector"] for r in rows])
+    
+    graceful.checkpoint("face_cluster:loaded")
     
     # 2. 归一化（如果还没归一化）
     norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
@@ -42,6 +46,7 @@ def cluster_faces(
     print(f"运行 DBSCAN (eps={eps}, min_samples={min_samples}, metric={metric})...")
     clusterer = DBSCAN(eps=eps, min_samples=min_samples, metric=metric)
     labels = clusterer.fit_predict(embeddings)
+    graceful.checkpoint("face_cluster:dbscan")
     
     # 4. 生成 person_id
     import uuid
@@ -67,15 +72,16 @@ def cluster_faces(
     
     return face_to_person
 
-def save_clusters(face_to_person: dict[str, str | None]):
+def save_clusters(face_to_person: dict[str, str | None], *, batch: int = 500):
     """将聚类结果保存到数据库。
     face_to_person 的 key 是 vector_id（LanceDB），需要通过 asset_id 关联到 SQLite faces 表。
     """
     # 1. 从 LanceDB 读取 vector_id -> asset_id 映射
     db = connect()
     tbl = ensure_face_table(db)
-    df = tbl.to_pandas()[["vector_id", "asset_id"]]
-    vec_to_asset = dict(zip(df["vector_id"], df["asset_id"]))
+    # S9：只读 2 列做映射，不再把整表（含向量）读入 pandas
+    vec_to_asset = {r["vector_id"]: r["asset_id"] for r in
+                    tbl.to_lance().to_table(columns=["vector_id", "asset_id"]).to_pylist()}
     
     # 2. 按 asset_id 分组，统计每个资产下的人脸数
     asset_face_counts = {}
@@ -121,16 +127,24 @@ def save_clusters(face_to_person: dict[str, str | None]):
                 existing.person_id = person_id
         s.commit()
     
-        # —— 追加：同步 person_id 到 LanceDB face_vectors ——
-        from app.infra.lancedb_client import upsert_rows
+        # —— 追加：同步 person_id 到 LanceDB face_vectors（S9：按 vector_id 分块） ——
         db = connect()
         tbl = ensure_face_table(db)
-        rows = tbl.to_lance().to_table().to_pylist()
-        for r in rows:
-            r["person_id"] = face_to_person.get(r["vector_id"])
-        if rows:
-            upsert_rows(tbl, rows)
-        print(f"✓ LanceDB person_id 已同步 ({len(rows)} 行)")
+        ids = [r["vector_id"] for r in
+               tbl.to_lance().to_table(columns=["vector_id"]).to_pylist()]
+        size = max(1, int(batch))
+        total = 0
+        for i in range(0, len(ids), size):
+            graceful.checkpoint("face_cluster:chunk")
+            part = ids[i:i + size]
+            rows = tbl.to_lance().to_table(
+                filter=f"vector_id IN ({_sql_str_list(part)})").to_pylist()
+            for r in rows:
+                r["person_id"] = face_to_person.get(r["vector_id"])
+            if rows:
+                upsert_rows(tbl, rows)
+                total += len(rows)
+        print(f"✓ LanceDB person_id 已同步 ({total} 行)")
 
     n_clustered = sum(1 for pid in face_to_person.values() if pid is not None)
     print(f"✓ 保存聚类结果: {n_clustered}/{len(face_to_person)} 个人脸已分配身份")

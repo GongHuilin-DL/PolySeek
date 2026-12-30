@@ -18,16 +18,25 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from app.core import graceful_exit as graceful
 from app.core.config import settings
 from app.core.embeddings import SigLIP2Embedder
 from app.core.fs_walk import IMG_EXT, VID_EXT, scan_tree
 from app.core.ingest import MediaIngestor
 from app.infra.lancedb_client import (
     connect, ensure_face_table, ensure_media_table, ensure_scalar_indexes,
+    maybe_optimize as maybe_optimize_tbl,
 )
 
 
 def main():
+    state = {"done": 0, "total": 0}
+    with graceful.script_guard(
+            note_fn=lambda: f"已处理 {state['done']}/{state['total']}，下次运行自动续跑"):
+        _run(state)
+
+
+def _run(state):
     ap = argparse.ArgumentParser()
     ap.add_argument("src", type=Path, nargs="?", default=None, help="媒体目录")
     ap.add_argument("--tags", default="", help="全局标签，逗号分隔")
@@ -44,6 +53,16 @@ def main():
     ap.add_argument("--list-links", action="store_true", help="只列出目录链接后退出")
     ap.add_argument("--dry-run", action="store_true", help="只列文件，不入库")
     ap.add_argument("--no-optimize", action="store_true")
+    # ---- 新增可选参数（默认行为不变：--batch 1 精确走现状单文件路径） ----
+    ap.add_argument("--batch", "-b", type=int, default=16,
+                    help="每批文件数（已确认默认 16）；1 = 精确走现有 ingest() 单文件路径")
+    ap.add_argument("--prefetch", type=int, default=0, help="并行准备线程上限，0=自动")
+    ap.add_argument("--optimize-min-interval", type=float, default=0,
+                    help="Q5-B 跨进程 optimize 时间窗秒数，0=现状（无条件 optimize）")
+    ap.add_argument("--no-verify-batch", action="store_true",
+                    help="关闭批量推理首块等价性校验（默认开启）")
+    ap.add_argument("--verify-epsilon", type=float, default=1e-5,
+                    help="批量推理首块校验阈值（已确认 1e-5），超阈值自动降级逐样本")
     args = ap.parse_args()
 
     src = args.src or settings.samples_dir
@@ -114,12 +133,31 @@ def main():
                         face_embedder=fe, face_tbl=ftbl,
                         operator="cli", source="cli")
 
+    state["total"] = len(files)
     cnt = {"new": 0, "repair": 0, "skip": 0, "missing": 0, "error": 0}
     n_rows = n_faces = 0
-    for i, p in enumerate(files, 1):
-        out = ing.ingest(p, tags=tags, force=args.force,
-                         faces=args.faces or args.faces_video,
-                         faces_video=args.faces_video)
+    print(f"批量模式 batch={args.batch}（视频批固定为 1，不与图片混批）")
+    if args.batch > 1:
+        # 分批 + 检查点由 ingest_batch 内部实现（批边界 / 单视频完成处）
+        outs = ing.ingest_batch(
+            files, tags=tags, force=args.force,
+            faces=args.faces or args.faces_video, faces_video=args.faces_video,
+            batch_size=args.batch, prefetch=args.prefetch or None,
+            verify=not args.no_verify_batch, epsilon=args.verify_epsilon)
+        pairs = list(zip(files, outs))
+        state["done"] = len(outs)
+    else:
+        pairs = []
+        for i, p in enumerate(files, 1):
+            graceful.checkpoint("ingest_all:file")
+            out = ing.ingest(p, tags=tags, force=args.force,
+                             faces=args.faces or args.faces_video,
+                             faces_video=args.faces_video)
+            pairs.append((p, out))
+            state["done"] = i
+            if i % 50 == 0:
+                print(f"  ... {i}/{len(files)}")
+    for i, (p, out) in enumerate(pairs, 1):
         cnt[out.status] = cnt.get(out.status, 0) + 1
         n_rows += out.n_rows
         n_faces += out.n_faces
@@ -128,7 +166,7 @@ def main():
             print(f"  [{out.status.upper()}] {p.name} 行数={out.n_rows}{extra}")
         elif out.status == "error":
             print(f"  [ERR] {p.name}: {out.message}")
-        if i % 50 == 0:
+        if args.batch > 1 and i % 50 == 0:
             print(f"  ... {i}/{len(files)}")
 
     if not args.no_optimize:
@@ -140,7 +178,8 @@ def main():
             if t is None:
                 continue
             try:
-                t.optimize()
+                # Q5-B：min_interval=0（默认）时精确等价于现状的无条件 optimize
+                maybe_optimize_tbl(t, min_interval=args.optimize_min_interval)
             except Exception as e:
                 print(f"[WARN] optimize: {e}")
 

@@ -74,6 +74,7 @@
                 <button onclick="switchTab('suggestions')" id="tab-suggestions" class="border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:border-slate-300 whitespace-nowrap py-4 px-1 border-b-2 font-medium text-sm transition-colors">🏷️ 标注审核</button>
                 <button onclick="switchTab('persons')" id="tab-persons" class="border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:border-slate-300 whitespace-nowrap py-4 px-1 border-b-2 font-medium text-sm transition-colors">👤 人脸身份</button>
                 <button onclick="switchTab('reconcile')" id="tab-reconcile" class="border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:border-slate-300 whitespace-nowrap py-4 px-1 border-b-2 font-medium text-sm transition-colors">📊 对账报告</button>
+                <button onclick="switchTab('llm')" id="tab-llm" class="border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:border-slate-300 whitespace-nowrap py-4 px-1 border-b-2 font-medium text-sm transition-colors">⚙️ LLM 配置</button>
             </nav>
         </div>
 
@@ -114,10 +115,23 @@
                     <select id="search-image-mode" class="rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-sm px-3 py-2">
                         <option value="visual">以图搜图</option><option value="face">以脸搜脸</option>
                     </select>
+                    <span class="text-sm text-slate-600 dark:text-slate-400" id="llm-pick-label" title="智能模式启用时生效">LLM 服务</span>
+                    <select id="search-llm-provider" onchange="onSearchLlmProviderChange()" class="rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-sm px-3 py-2 max-w-[14rem]"><option value="">默认（配置页）</option></select>
+                    <select id="search-llm-model" class="rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-sm px-3 py-2 max-w-[18rem]"><option value="">默认模型</option></select>
+                    <button onclick="refreshSearchLlmModels(true)" title="从服务刷新可用模型" class="text-sm px-2 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 hover:border-primary">🔄</button>
                     <label class="text-sm text-slate-600 dark:text-slate-400">召回上限</label>
                     <select id="search-topk" class="rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-sm px-3 py-2">
                         <option value="200">200</option><option value="500">500</option>
-                        <option value="1000" selected>1000</option><option value="2000">2000</option>
+                        <option value="1000" selected>1000</option><option value="1500">1500</option>
+                        <option value="2000">2000</option><option value="2500">2500</option>
+                        <option value="3000">3000</option><option value="3500">3500</option>
+                        <option value="4000">4000</option><option value="4500">4500</option>
+                        <option value="5000">5000</option><option value="5500">5500</option>
+                        <option value="6000">6000</option><option value="6500">6500</option>
+                        <option value="7000">7000</option><option value="7500">7500</option>
+                        <option value="8000">8000</option><option value="8500">8500</option>
+                        <option value="9000">9000</option><option value="9500">9500</option>
+                        <option value="10000">10000</option>
                     </select>
                     <button onclick="doSearch()" class="inline-flex items-center px-4 py-2 border border-transparent text-sm font-medium rounded-lg shadow-sm text-white bg-primary hover:bg-primary-hover transition-colors">执行搜索</button>
                 </div>
@@ -241,6 +255,87 @@
             </div>
 
         </div>
+
+        <!-- LLM 配置面板 -->
+        <div id="panel-llm" class="panel hidden space-y-6">
+            <div class="bg-white dark:bg-slate-800 p-6 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700">
+                <div class="flex flex-wrap justify-between items-center gap-3 mb-4">
+                    <div>
+                        <h2 class="text-lg font-semibold">LLM 服务与模型配置</h2>
+                        <p class="text-sm text-slate-500 dark:text-slate-400">智能搜索 / 认知增强所用模型；支持本地 Ollama、llama.cpp、LM Studio、vLLM 与任意云端 LLM API。配置保存在 <code>MS_DATA_DIR/llm_config.json</code>，与 CLI 标注脚本共用。</p>
+                    </div>
+                    <div class="flex items-center gap-2">
+                        <button onclick="refreshLlmStatus()" class="sbtn">🔄 刷新状态</button>
+                        <button onclick="saveLlmConfig(true)" class="sbtn sbtn-primary">💾 保存并应用</button>
+                    </div>
+                </div>
+                <div id="llm-status-bar" class="text-sm p-3 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700">正在读取配置…</div>
+            </div>
+
+            <!-- 默认选择 -->
+            <div class="bg-white dark:bg-slate-800 p-6 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700">
+                <h3 class="font-semibold mb-4">① 默认 LLM 服务与模型</h3>
+                <div class="grid grid-cols-1 md:grid-cols-4 gap-4 items-end">
+                    <div><label class="block text-sm mb-1">服务 / Provider</label><select id="llm-provider" onchange="onLlmProviderChange()" class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-3 py-2 text-sm"></select></div>
+                    <div><label class="block text-sm mb-1">模型（可手输）</label><input id="llm-model" list="llm-model-list" class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-3 py-2 text-sm"><datalist id="llm-model-list"></datalist></div>
+                    <div><label class="block text-sm mb-1">服务地址 Base URL（留空用默认）</label><input id="llm-base-url" class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-3 py-2 text-sm" placeholder="http://127.0.0.1:11434/v1"></div>
+                    <div><label class="block text-sm mb-1">API Key（云端；本机保存）</label><input id="llm-api-key" type="password" class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-3 py-2 text-sm" placeholder="留空表示使用环境变量"></div>
+                </div>
+                <div class="flex flex-wrap gap-3 mt-4 items-center">
+                    <button onclick="refreshLlmModels(true)" class="sbtn">📋 从服务读取模型</button>
+                    <button onclick="testLlmSelection()" class="sbtn">🧪 连通性测试</button>
+                    <label class="flex items-center gap-2 text-sm cursor-pointer"><input type="checkbox" id="llm-auto-takeover" class="w-4 h-4"><span>自动接管（启动服务时自动探测并拉起本地服务）</span></label>
+                    <span id="llm-test-hint" class="text-sm text-slate-500 dark:text-slate-400"></span>
+                </div>
+            </div>
+
+            <!-- 本地安装探测 / 服务接管 -->
+            <div class="bg-white dark:bg-slate-800 p-6 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700">
+                <h3 class="font-semibold mb-2">② 本地服务：自动探测 / 手动接管 / 服务管理</h3>
+                <p class="text-sm text-slate-500 dark:text-slate-400 mb-4">检测不到安装时，在下方填入可执行文件（及模型）路径即可接管；「启动」只作用于本程序登记的进程，不会误杀你已在运行的服务。</p>
+                <div id="llm-detect-cards" class="grid grid-cols-1 lg:grid-cols-2 gap-4"></div>
+            </div>
+
+            <!-- 模型管理 -->
+            <div class="bg-white dark:bg-slate-800 p-6 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700">
+                <h3 class="font-semibold mb-4">③ 模型管理（Ollama 拉取 / 当前服务模型清单）</h3>
+                <div class="flex flex-wrap gap-3 items-end">
+                    <div><label class="block text-sm mb-1">目标服务</label><select id="llm-pull-provider" class="rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-3 py-2 text-sm"><option value="ollama-native">ollama-native</option><option value="ollama">ollama (OpenAI 兼容)</option></select></div>
+                    <div><label class="block text-sm mb-1">模型名</label><input id="llm-pull-model" class="rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-3 py-2 text-sm w-64" placeholder="qwen2.5vl:7b"></div>
+                    <button onclick="pullLlmModel()" class="sbtn">⬇️ 拉取模型</button>
+                    <button onclick="refreshLlmModels(true)" class="sbtn">🔄 刷新清单</button>
+                    <span id="llm-pull-hint" class="text-sm text-slate-500 dark:text-slate-400"></span>
+                </div>
+                <div id="llm-model-chips" class="mt-4 flex flex-wrap gap-2 text-sm"></div>
+            </div>
+
+            <!-- 代理与网络 -->
+            <div class="bg-white dark:bg-slate-800 p-6 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700">
+                <h3 class="font-semibold mb-2">④ 代理与网络（海外云端 LLM 必填）</h3>
+                <p class="text-sm text-slate-500 dark:text-slate-400 mb-4">支持 <code>http://</code> / <code>https://</code> / <code>socks5://</code>；可带账号密码（页面回显脱敏）。本地 <code>127.0.0.1</code> / <code>localhost</code> 恒直连，不会被全局代理劫持。不填则自动读取系统 <code>HTTPS_PROXY</code> / <code>HTTP_PROXY</code> / <code>NO_PROXY</code>；单服务可在下方「专属代理」或 CLI <code>--proxy provider=URL</code> 覆盖。</p>
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-4 items-end">
+                    <div><label class="block text-sm mb-1">全局代理（留空用环境变量）</label><input id="llm-proxy" class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-3 py-2 text-sm" placeholder="http://127.0.0.1:7890 或 socks5://user:pass@host:1080"></div>
+                    <div><label class="block text-sm mb-1">不走代理的主机（逗号分隔）</label><input id="llm-no-proxy" class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-3 py-2 text-sm" placeholder="localhost,127.0.0.1,.internal.example.com"></div>
+                </div>
+                <div id="llm-proxy-hint" class="text-sm text-slate-500 dark:text-slate-400 mt-3"></div>
+            </div>
+
+            <!-- 自定义服务 -->
+            <div class="bg-white dark:bg-slate-800 p-6 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700">
+                <h3 class="font-semibold mb-2">⑤ 自定义 / 云端 LLM API 服务</h3>
+                <p class="text-sm text-slate-500 dark:text-slate-400 mb-4">任何 OpenAI 兼容（含自建网关、云厂商）或 Ollama 兼容端点都可注册；注册后出现在服务下拉框与 CLI 的 --providers 中。</p>
+                <div class="grid grid-cols-1 md:grid-cols-4 gap-4 items-end">
+                    <div><label class="block text-sm mb-1">名称</label><input id="llm-new-name" class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-3 py-2 text-sm" placeholder="my-cloud-llm"></div>
+                    <div class="md:col-span-2"><label class="block text-sm mb-1">Base URL</label><input id="llm-new-url" class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-3 py-2 text-sm" placeholder="https://api.example.com/v1"></div>
+                    <div><label class="block text-sm mb-1">默认模型</label><input id="llm-new-model" class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-3 py-2 text-sm" placeholder="model-id"></div>
+                    <div><label class="block text-sm mb-1">协议</label><select id="llm-new-kind" class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-3 py-2 text-sm"><option value="openai">OpenAI 兼容</option><option value="ollama">Ollama 原生</option></select></div>
+                    <div><label class="block text-sm mb-1">API Key</label><input id="llm-new-key" type="password" class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-3 py-2 text-sm"></div>
+                    <div><label class="block text-sm mb-1">专属代理（可选）</label><input id="llm-new-proxy" class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-3 py-2 text-sm" placeholder="http://127.0.0.1:7890"></div>
+                    <div class="md:col-span-2 flex gap-3"><button onclick="addLlmProvider()" class="sbtn sbtn-green">➕ 注册服务</button><span id="llm-new-hint" class="text-sm text-slate-500 dark:text-slate-400 self-center"></span></div>
+                </div>
+                <div id="llm-custom-list" class="mt-4 flex flex-wrap gap-2 text-sm"></div>
+            </div>
+        </div>
     </div>
 
     <!-- Lightbox 图像查看器 -->
@@ -304,8 +399,10 @@ let suggestionsState={items:[],page:1,pageSize:50,total:0};
 let personsState={items:[],page:1,pageSize:12};
 let suggestionsSelected=new Set(), suggestionsBusy=false;
 let personMode='normal', mergeSelected=new Set(), splitPersonId=null, splitSelected=new Set();
+let activeTab='search';
 
 function switchTab(name){
+    activeTab=name;
     document.querySelectorAll('.panel').forEach(p=>{p.classList.add('hidden');p.classList.remove('block');});
     document.getElementById('panel-'+name).classList.remove('hidden'); document.getElementById('panel-'+name).classList.add('block');
     document.querySelectorAll('nav button').forEach(b=>{b.classList.remove('tab-active');b.classList.add('border-transparent','text-slate-500','dark:text-slate-400');});
@@ -313,18 +410,22 @@ function switchTab(name){
     if(name==='assets' && assetsState.total===0) loadAssets(1);
     if(name==='suggestions') loadSuggestions(1);
     if(name==='persons') loadPersons();
+    if(name==='llm' && window.initLlmConfig) window.initLlmConfig();
 }
 
 function buildPager(page,totalPages,total,prefix){
     if(totalPages<=0) return '';
     return `<div class="flex flex-wrap items-center justify-between gap-3">
         <p class="text-sm text-slate-600 dark:text-slate-400">共 <span class="font-medium">${total}</span> 条，第 <span class="font-medium">${page}</span> / ${totalPages} 页</p>
-        <div class="flex items-center gap-2">
-            <button onclick="${prefix}Go(${page-1})" ${page<=1?'disabled':''} class="px-3 py-1.5 text-sm border border-slate-300 dark:border-slate-600 rounded-md bg-white dark:bg-slate-800 hover:border-primary hover:text-primary disabled:opacity-40 disabled:cursor-not-allowed transition-colors">上一页</button>
-            <button onclick="${prefix}Go(${page+1})" ${page>=totalPages?'disabled':''} class="px-3 py-1.5 text-sm border border-slate-300 dark:border-slate-600 rounded-md bg-white dark:bg-slate-800 hover:border-primary hover:text-primary disabled:opacity-40 disabled:cursor-not-allowed transition-colors">下一页</button>
+        <div class="flex flex-wrap items-center gap-2">
+            <button onclick="${prefix}Go(1)" ${page<=1?'disabled':''} class="px-3 py-1.5 text-sm border border-slate-300 dark:border-slate-600 rounded-md bg-white dark:bg-slate-800 hover:border-primary hover:text-primary disabled:opacity-40 disabled:cursor-not-allowed transition-colors" title="首页 (Home)">首页</button>
+            <button onclick="${prefix}Go(${page-1})" ${page<=1?'disabled':''} class="px-3 py-1.5 text-sm border border-slate-300 dark:border-slate-600 rounded-md bg-white dark:bg-slate-800 hover:border-primary hover:text-primary disabled:opacity-40 disabled:cursor-not-allowed transition-colors" title="上一页 (← / PageUp / P)">上一页</button>
+            <button onclick="${prefix}Go(${page+1})" ${page>=totalPages?'disabled':''} class="px-3 py-1.5 text-sm border border-slate-300 dark:border-slate-600 rounded-md bg-white dark:bg-slate-800 hover:border-primary hover:text-primary disabled:opacity-40 disabled:cursor-not-allowed transition-colors" title="下一页 (→ / PageDown / N)">下一页</button>
+            <button onclick="${prefix}Go(${totalPages})" ${page>=totalPages?'disabled':''} class="px-3 py-1.5 text-sm border border-slate-300 dark:border-slate-600 rounded-md bg-white dark:bg-slate-800 hover:border-primary hover:text-primary disabled:opacity-40 disabled:cursor-not-allowed transition-colors" title="尾页 (End)">尾页</button>
             <span class="text-sm text-slate-500 dark:text-slate-400 ml-2">跳至</span>
             <input type="number" id="${prefix}-jump" min="1" max="${totalPages}" value="${page}" class="w-16 px-2 py-1.5 text-sm border border-slate-300 dark:border-slate-600 rounded-md text-center bg-white dark:bg-slate-800" onkeydown="if(event.key==='Enter')${prefix}Jump(${totalPages})">
             <button onclick="${prefix}Jump(${totalPages})" class="px-3 py-1.5 text-sm rounded-md bg-primary hover:bg-primary-hover text-white transition-colors">跳转</button>
+            <span class="text-xs text-slate-400 dark:text-slate-500 ml-1 hidden sm:inline">快捷键 ←/→ 翻页 · Home/End 首尾页</span>
         </div></div>`;
 }
 
@@ -334,6 +435,8 @@ function mediaPreview(url,mediaType,timestamp,cls){
     return `<img src="${url}" class="${cls} object-cover" onerror="this.remove()">`;
 }
 function chanName(c){ return {visual:'图像相似',semantic:'文本相关',filter:'标签命中',face:'人脸相似'}[c]||c; }
+/* 动态文本/属性统一转义：文件名、标签、AI 输出都可能含引号或尖括号 */
+function escHtml(v){ return String(v==null?'':v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 
 /* ============ 搜索 ============ */
 function clearImageSearch(){ document.getElementById('search-image').value=''; }
@@ -356,7 +459,12 @@ async function executeSearch(payload){
     const isSmart=document.getElementById('search-smart-mode').checked;
     const endpoint=isSmart?'/api/smart_search':'/api/search';
     let reqBody=payload;
-    if(isSmart){ reqBody={text:payload.semantic_text||null,image:payload.visual_image||null,face_image:payload.face_image||null,enable_rag:true,top_k:payload.top_k}; }
+    if(isSmart){
+        reqBody={text:payload.semantic_text||null,image:payload.visual_image||null,face_image:payload.face_image||null,enable_rag:true,top_k:payload.top_k};
+        const lp=document.getElementById('search-llm-provider'), lm=document.getElementById('search-llm-model');
+        if(lp&&lp.value) reqBody.llm_provider=lp.value;
+        if(lm&&lm.value) reqBody.llm_model=lm.value;
+    }
     try{
         const res=await fetch(API_BASE+endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(reqBody)});
         if(!res.ok){ const err=await res.json().catch(()=>({})); throw new Error('HTTP '+res.status+': '+JSON.stringify(err.detail||err)); }
@@ -364,7 +472,7 @@ async function executeSearch(payload){
         if(isSmart){ searchState.items=data.search_result?.items||[]; searchState.ai_summary=data.ai_summary; searchState.cognitive_plan=data.cognitive_plan; }
         else { searchState.items=data.items||[]; searchState.ai_summary=null; searchState.cognitive_plan=null; }
         searchState.page=1; renderSearchPage();
-    }catch(err){ document.getElementById('search-results').innerHTML=`<div class="col-span-full text-center py-12 text-red-500">搜索失败: ${err.message}</div>`; }
+    }catch(err){ document.getElementById('search-results').innerHTML=`<div class="col-span-full text-center py-12 text-red-500">搜索失败: ${escHtml(err.message)}</div>`; }
 }
 function renderSearchPage(){
     const {items,page,pageSize}=searchState;
@@ -378,12 +486,12 @@ function renderSearchPage(){
     let aiHeader='';
     if(searchState.cognitive_plan || searchState.ai_summary){
         const plan=searchState.cognitive_plan||{};
-        const tagsHtml=(plan.extracted_tags||[]).map(t=>`<span class="px-2 py-1 bg-indigo-100 text-indigo-800 dark:bg-indigo-900/40 dark:text-indigo-300 text-xs rounded-full">${t}</span>`).join(' ');
+        const tagsHtml=(plan.extracted_tags||[]).map(t=>`<span class="px-2 py-1 bg-indigo-100 text-indigo-800 dark:bg-indigo-900/40 dark:text-indigo-300 text-xs rounded-full">${escHtml(t)}</span>`).join(' ');
         aiHeader=`<div class="col-span-full mb-6 p-5 bg-gradient-to-r from-indigo-50 to-purple-50 dark:from-indigo-900/20 dark:to-purple-900/20 border border-indigo-200 dark:border-indigo-800 rounded-xl shadow-sm">
             <div class="flex items-center gap-2 mb-3"><span class="text-xl">🤖</span><h3 class="font-bold text-indigo-900 dark:text-indigo-200">AI 认知引擎</h3></div>
-            ${plan.rewritten_text?`<div class="mb-3 text-sm text-slate-600 dark:text-slate-300"><span class="font-semibold text-slate-800 dark:text-slate-100">🔍 语义改写：</span>${plan.rewritten_text}</div>`:''}
+            ${plan.rewritten_text?`<div class="mb-3 text-sm text-slate-600 dark:text-slate-300"><span class="font-semibold text-slate-800 dark:text-slate-100">🔍 语义改写：</span>${escHtml(plan.rewritten_text)}</div>`:''}
             ${tagsHtml?`<div class="mb-4 flex flex-wrap gap-2"><span class="font-semibold text-sm text-slate-800 dark:text-slate-100 mr-1">🏷️ 提取标签：</span>${tagsHtml}</div>`:''}
-            ${searchState.ai_summary?`<div class="mt-4 pt-4 border-t border-indigo-200 dark:border-indigo-700"><div class="flex items-center gap-2 mb-2"><span class="text-lg">💡</span><h4 class="font-semibold text-purple-900 dark:text-purple-200">RAG 场景总结</h4></div><p class="text-sm text-slate-700 dark:text-slate-300 leading-relaxed whitespace-pre-line">${searchState.ai_summary}</p></div>`:''}
+            ${searchState.ai_summary?`<div class="mt-4 pt-4 border-t border-indigo-200 dark:border-indigo-700"><div class="flex items-center gap-2 mb-2"><span class="text-lg">💡</span><h4 class="font-semibold text-purple-900 dark:text-purple-200">RAG 场景总结</h4></div><p class="text-sm text-slate-700 dark:text-slate-300 leading-relaxed whitespace-pre-line">${escHtml(searchState.ai_summary)}</p></div>`:''}
         </div>`;
     }
 
@@ -393,7 +501,7 @@ function renderSearchPage(){
         const isImg=item.media_type!=='video';
         const hasFaces=(item.matched_faces||[]).length>0;
         const fitCls=hasFaces?'object-contain bg-black':'object-cover';
-        const segBtns=(item.media_type==='video' && (item.matched_segments||[]).length)?`<div class="flex flex-wrap gap-1 mt-2">${(item.matched_segments||[]).slice(0,4).map(sg=>`<button onclick="event.stopPropagation();openSegmentPlayer('${url.replace(/'/g,"\\'")}', ${sg.timestamp}, '${(item.title||item.asset_id).replace(/'/g,"\\'")} · ${sg.scene_id}')" class="px-1.5 py-0.5 text-[10px] rounded bg-primary/10 text-primary hover:bg-primary/20" title="跳到 ${sg.timestamp}s">▶ ${(sg.timestamp||0).toFixed(1)}s</button>`).join('')}${(item.matched_segments||[]).length>4?`<span class="text-[10px] text-slate-400">+${item.matched_segments.length-4}</span>`:''}</div>`:'';
+        const segBtns=(item.media_type==='video' && (item.matched_segments||[]).length)?`<div class="flex flex-wrap gap-1 mt-2">${(item.matched_segments||[]).slice(0,4).map(sg=>`<button onclick="event.stopPropagation();openSegmentPlayer('${url.replace(/'/g,"\\'")}', ${sg.timestamp}, '${escHtml((item.title||item.asset_id).replace(/'/g,"\\'") + " · " + String(sg.scene_id==null?"":sg.scene_id).replace(/'/g,"\\'"))}')" class="px-1.5 py-0.5 text-[10px] rounded bg-primary/10 text-primary hover:bg-primary/20" title="跳到 ${sg.timestamp}s">▶ ${(sg.timestamp||0).toFixed(1)}s</button>`).join('')}${(item.matched_segments||[]).length>4?`<span class="text-[10px] text-slate-400">+${item.matched_segments.length-4}</span>`:''}</div>`:'';
         return `<div class="bg-white dark:bg-slate-800 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700 overflow-hidden hover:shadow-md transition-shadow">
             <div class="relative w-full h-48 bg-slate-100 dark:bg-slate-700 ${isImg?'cursor-pointer':''}" ${isImg?`data-vi="${i}"`:''}>
                 <div class="absolute inset-0 flex items-center justify-center text-slate-400 text-sm">无预览</div>
@@ -404,12 +512,12 @@ function renderSearchPage(){
                 <div class="absolute top-2 right-2 bg-black/60 text-white text-xs px-2 py-1 rounded-full">${item.media_type==='video'?'🎬 视频':'🖼️ 图片'}${hasFaces?` · 👤 ${item.matched_faces.length}`:''}</div>
             </div>
             <div class="p-4">
-                <div class="font-semibold truncate mb-2" title="${item.title||item.asset_id}">${item.title||item.asset_id.substring(0,8)+'...'}</div>
-                <div class="flex flex-wrap gap-1 mb-3">${(item.tags||[]).slice(0,3).map(t=>`<span class="px-2 py-0.5 rounded text-xs font-medium bg-primary/10 text-primary">${t}</span>`).join('')}${(item.tags||[]).length>3?`<span class="px-2 py-0.5 rounded text-xs bg-slate-100 dark:bg-slate-700 text-slate-500 dark:text-slate-400">+${item.tags.length-3}</span>`:''}</div>
+                <div class="font-semibold truncate mb-2" title="${escHtml(item.title||item.asset_id)}">${escHtml(item.title||item.asset_id.substring(0,8)+'...')}</div>
+                <div class="flex flex-wrap gap-1 mb-3">${(item.tags||[]).slice(0,3).map(t=>`<span class="px-2 py-0.5 rounded text-xs font-medium bg-primary/10 text-primary">${escHtml(t)}</span>`).join('')}${(item.tags||[]).length>3?`<span class="px-2 py-0.5 rounded text-xs bg-slate-100 dark:bg-slate-700 text-slate-500 dark:text-slate-400">+${item.tags.length-3}</span>`:''}</div>
                 <div class="text-xs text-slate-500 dark:text-slate-400 space-y-1">
                     <div class="flex justify-between"><span>综合排名分</span><span class="font-medium text-primary">${(item.rrf_score??0).toFixed(4)}</span></div>
-                    ${(item.sources||[]).map(s=>`<div class="flex justify-between"><span>${chanName(s.channel)}</span><span class="font-mono">${s.score.toFixed(3)}</span></div>`).join('')}
-                    ${item.scene_id?`<div>场景: <span class="font-mono">${item.scene_id}</span></div>`:''}
+                    ${(item.sources||[]).map(s=>`<div class="flex justify-between"><span>${escHtml(chanName(s.channel))}</span><span class="font-mono">${s.score.toFixed(3)}</span></div>`).join('')}
+                    ${item.scene_id?`<div>场景: <span class="font-mono">${escHtml(item.scene_id)}</span></div>`:''}
                     ${item.timestamp!=null?`<div>命中时间: ${item.timestamp.toFixed(1)}s</div>`:''}
                     ${item.matched_segment_count>1?`<div class="text-primary font-medium">✨ 折叠: ${item.matched_segment_count} 个片段</div>`:''}
                 </div>
@@ -436,7 +544,7 @@ async function loadAssets(page=1){
         const data=await res.json();
         assetsState.total=data.total;
         renderAssetsTable(data.items||[]); renderAssetsPagination();
-    }catch(err){ tbody.innerHTML=`<tr><td colspan="6" class="px-6 py-12 text-center text-red-500">加载失败: ${err.message}</td></tr>`; }
+    }catch(err){ tbody.innerHTML=`<tr><td colspan="6" class="px-6 py-12 text-center text-red-500">加载失败: ${escHtml(err.message)}</td></tr>`; }
 }
 function renderAssetsTable(items){
     const tbody=document.getElementById('assets-tbody');
@@ -444,8 +552,8 @@ function renderAssetsTable(items){
     tbody.innerHTML=items.map(it=>`<tr class="hover:bg-slate-50 dark:hover:bg-slate-700/50 transition-colors">
         <td class="px-6 py-4 whitespace-nowrap text-sm font-mono text-slate-600 dark:text-slate-300">${it.asset_id.substring(0,8)}...</td>
         <td class="px-6 py-4 whitespace-nowrap text-sm"><span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium ${it.media_type==='video'?'bg-purple-100 text-purple-800 dark:bg-purple-900/40 dark:text-purple-300':'bg-blue-100 text-blue-800 dark:bg-blue-900/40 dark:text-blue-300'}">${it.media_type==='video'?'视频':'图片'}</span></td>
-        <td class="px-6 py-4 text-sm text-slate-700 dark:text-slate-300 truncate max-w-xs" title="${it.file_path}">${it.file_path?it.file_path.split(/[/\\]/).pop():'未知'}</td>
-        <td class="px-6 py-4 text-sm text-slate-600 dark:text-slate-400">${(it.tags||[]).join(', ')||'-'}</td>
+        <td class="px-6 py-4 text-sm text-slate-700 dark:text-slate-300 truncate max-w-xs" title="${escHtml(it.file_path)}">${escHtml(it.file_path?it.file_path.split(/[/\\]/).pop():'未知')}</td>
+        <td class="px-6 py-4 text-sm text-slate-600 dark:text-slate-400">${escHtml((it.tags||[]).join(', ')||'-')}</td>
         <td class="px-6 py-4 whitespace-nowrap text-sm">${it.is_searchable?'<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-green-100 text-green-800 dark:bg-green-900/40 dark:text-green-300">可检索</span>':'<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-slate-100 text-slate-600 dark:bg-slate-700 dark:text-slate-400">隐藏</span>'}</td>
         <td class="px-6 py-4 whitespace-nowrap text-right text-sm font-medium"><button onclick="deleteAsset('${it.asset_id}')" class="text-red-600 hover:text-red-900 dark:text-red-400 transition-colors">删除</button></td>
     </tr>`).join('');
@@ -471,7 +579,7 @@ async function loadSuggestions(page=1){
         const data=await res.json();
         suggestionsState.items=data.items||[]; suggestionsState.total=data.total||0;
         renderSuggestionsPage();
-    }catch(err){ tbody.innerHTML=`<tr><td colspan="7" class="px-6 py-12 text-center text-red-500">加载失败: ${err.message}</td></tr>`; }
+    }catch(err){ tbody.innerHTML=`<tr><td colspan="7" class="px-6 py-12 text-center text-red-500">加载失败: ${escHtml(err.message)}</td></tr>`; }
 }
 function renderSuggestionsPage(){
     const {items,page,pageSize,total}=suggestionsState;
@@ -487,9 +595,9 @@ function renderSuggestionsPage(){
             <td class="px-6 py-4 whitespace-nowrap text-sm font-mono text-slate-600 dark:text-slate-300">${sug.suggestion_id.substring(0,8)}...</td>
             <td class="px-6 py-4 whitespace-nowrap text-sm font-mono text-slate-600 dark:text-slate-300">${sug.asset_id.substring(0,8)}...</td>
             <td class="px-6 py-4 whitespace-nowrap text-sm text-slate-900 dark:text-slate-100 capitalize">${sug.kind}</td>
-            <td class="px-6 py-4 text-sm text-slate-700 dark:text-slate-300 max-w-md truncate" title="${sug.value}">${sug.value}</td>
+            <td class="px-6 py-4 text-sm text-slate-700 dark:text-slate-300 max-w-md truncate" title="${escHtml(sug.value)}">${escHtml(sug.value)}</td>
             <td class="px-6 py-4 whitespace-nowrap text-sm">${badge}</td>
-            <td class="px-6 py-4 whitespace-nowrap text-right text-sm font-medium" onclick="event.stopPropagation()">${sug.status==='proposed'?`<span class="space-x-3"><button onclick="approveSuggestion('${sug.suggestion_id}')" class="text-green-600 hover:text-green-900 dark:text-green-400 font-semibold">批准</button><button onclick="rejectSuggestion('${sug.suggestion_id}')" class="text-red-600 hover:text-red-900 dark:text-red-400 font-semibold">拒绝</button></span>`:`<span class="text-slate-400">审核人: ${sug.reviewer||'未知'}</span>`}</td>
+            <td class="px-6 py-4 whitespace-nowrap text-right text-sm font-medium" onclick="event.stopPropagation()">${sug.status==='proposed'?`<span class="space-x-3"><button onclick="approveSuggestion('${sug.suggestion_id}')" class="text-green-600 hover:text-green-900 dark:text-green-400 font-semibold">批准</button><button onclick="rejectSuggestion('${sug.suggestion_id}')" class="text-red-600 hover:text-red-900 dark:text-red-400 font-semibold">拒绝</button></span>`:`<span class="text-slate-400">审核人: ${escHtml(sug.reviewer||'未知')}</span>`}</td>
         </tr>`;
     }).join('');
     pag.innerHTML=buildPager(page,totalPages,total,'suggestions');
@@ -556,14 +664,14 @@ function renderPersonsPage(){
                 <div class="absolute inset-0 flex items-center justify-center text-slate-500 text-xs">无图</div>
                 ${isVid?`<video src="${url}" preload="metadata" class="relative w-full h-full object-cover"></video>`:`<img src="${url}" class="relative w-full h-full object-contain" onerror="this.remove()">`}
                 ${isFaceSel?'<div class="absolute top-0 right-0 bg-amber-400 text-black text-[10px] px-1 font-bold">✓</div>':''}
-                <div class="absolute bottom-0 left-0 right-0 bg-black/60 text-white text-[10px] p-1 truncate opacity-0 group-hover:opacity-100 transition-opacity">${face.face_id.substring(0,8)}</div>
+                <div class="absolute bottom-0 left-0 right-0 bg-black/60 text-white text-[10px] p-1 truncate opacity-0 group-hover:opacity-100 transition-opacity">${escHtml(face.face_id.substring(0,8))}</div>
             </div>`;
         }).join('');
         const mergeCheck=personMode==='merge'?`<div class="absolute top-2 right-2 w-5 h-5 rounded border-2 flex items-center justify-center text-xs ${isMergeSel?'bg-primary border-primary text-white':'border-slate-300 dark:border-slate-600'}">${isMergeSel?'✓':''}</div>`:'';
         return `<div class="relative bg-white dark:bg-slate-800 rounded-xl shadow-sm border ${cardBorder} p-6 hover:shadow-md transition-all ${personMode==='merge'?'cursor-pointer':''}" ${personMode==='merge'?`onclick="toggleMergeSelect('${p.person_id}')"`:''}>
             ${mergeCheck}
             <div class="flex items-center justify-between mb-4">
-                <h3 class="text-lg font-semibold text-slate-900 dark:text-white font-mono text-sm">${p.person_id}</h3>
+                <h3 class="text-lg font-semibold text-slate-900 dark:text-white font-mono text-sm">${escHtml(p.person_id)}</h3>
                 <div class="flex items-center gap-2">
                     <span class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-primary/10 text-primary">${p.face_count} 张</span>
                     ${personMode==='normal'?`<button onclick="enterSplitMode('${p.person_id}')" class="text-xs text-slate-400 hover:text-amber-600 transition-colors" title="拆分此身份">✂ 拆分</button>`:''}
@@ -582,7 +690,7 @@ function personsJump(max){ let t=parseInt(document.getElementById('persons-jump'
 function toggleMergeMode(){ if(personMode==='merge'){ cancelMergeMode(); return; } personMode='merge'; mergeSelected.clear(); splitPersonId=null; splitSelected.clear(); document.getElementById('btn-merge-mode').classList.add('bg-primary','text-white'); document.getElementById('merge-toolbar').classList.remove('hidden'); document.getElementById('split-toolbar').classList.add('hidden'); updateMergeToolbar(); renderPersonsPage(); }
 function cancelMergeMode(){ personMode='normal'; mergeSelected.clear(); document.getElementById('btn-merge-mode').classList.remove('bg-primary','text-white'); document.getElementById('merge-toolbar').classList.add('hidden'); renderPersonsPage(); }
 function toggleMergeSelect(pid){ if(personMode!=='merge')return; if(mergeSelected.has(pid)) mergeSelected.delete(pid); else mergeSelected.add(pid); updateMergeToolbar(); renderPersonsPage(); }
-function updateMergeToolbar(){ const cnt=mergeSelected.size; document.getElementById('merge-count').textContent=`已选 ${cnt}`; const sel=document.getElementById('merge-target'); sel.innerHTML=[...mergeSelected].map(pid=>`<option value="${pid}">${pid}</option>`).join(''); sel.disabled=cnt<2; }
+function updateMergeToolbar(){ const cnt=mergeSelected.size; document.getElementById('merge-count').textContent=`已选 ${cnt}`; const sel=document.getElementById('merge-target'); sel.innerHTML=[...mergeSelected].map(pid=>`<option value="${escHtml(pid)}">${escHtml(pid)}</option>`).join(''); sel.disabled=cnt<2; }
 async function executeMerge(){ if(mergeSelected.size<2){ alert('至少选择 2 个身份'); return; } const target=document.getElementById('merge-target').value; const sources=[...mergeSelected].filter(p=>p!==target); if(!target){ alert('请选择保留的目标身份'); return; } if(sources.length===0){ alert('合并来源为空，请检查选择'); return; } const payload={target,sources}; if(!confirm(`确认将 ${sources.length} 个身份合并到 ${target}？\n合并后不可自动撤销。`))return; try{ const res=await fetch(`${API_BASE}/api/admin/persons/merge`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}); const data=await res.json(); if(res.ok && data.status==='ok') alert(`✓ 合并成功：${data.merged_faces} 张人脸已归入 ${target}`); else alert('✗ 合并失败:\n'+JSON.stringify(data.detail||data,null,2)); }catch(e){ alert('请求失败: '+e.message); } cancelMergeMode(); loadPersons(); }
 function enterSplitMode(pid){ personMode='split'; splitPersonId=pid; splitSelected.clear(); mergeSelected.clear(); document.getElementById('split-toolbar').classList.remove('hidden'); document.getElementById('merge-toolbar').classList.add('hidden'); document.getElementById('btn-merge-mode').classList.remove('bg-primary','text-white'); updateSplitToolbar(); renderPersonsPage(); setTimeout(()=>{ document.getElementById('panel-persons').scrollIntoView({behavior:'smooth'}); },100); }
 function cancelSplitMode(){ personMode='normal'; splitPersonId=null; splitSelected.clear(); document.getElementById('split-toolbar').classList.add('hidden'); renderPersonsPage(); }
@@ -808,8 +916,27 @@ function closeSegmentPlayer(){
 }
 
 /* ============ 全局快捷键 ============ */
+/* 翻页快捷键：← / PageUp / P 上一页，→ / PageDown / N 下一页，Home 首页，End 尾页。
+   只在「查看器未打开、片段播放器未打开、非输入控件聚焦」时生效，避免与查看器/表单冲突。*/
+const PAGE_NAV={
+    search:{go:p=>searchGo(p), total:()=>Math.ceil(searchState.items.length/searchState.pageSize)||1},
+    assets:{go:p=>assetsGo(p), total:()=>Math.ceil(assetsState.total/assetsState.pageSize)||1},
+    suggestions:{go:p=>suggestionsGo(p), total:()=>Math.ceil(suggestionsState.total/suggestionsState.pageSize)||1},
+    persons:{go:p=>personsGo(p), total:()=>Math.ceil(personsState.items.length/personsState.pageSize)||1}
+};
+function pageNav(delta,absolute){
+    const nav=PAGE_NAV[activeTab]; if(!nav)return false;
+    const tp=nav.total(); if(tp<=0)return false;
+    nav.go(absolute==='first'?1:absolute==='last'?tp:Math.min(Math.max(1,navCurrent(activeTab)+delta),tp));
+    return true;
+}
+function navCurrent(tab){
+    return ({search:searchState.page,assets:assetsState.page,
+             suggestions:suggestionsState.page,persons:personsState.page})[tab]||1;
+}
 document.addEventListener('keydown',function(e){
-    if(e.target.tagName==='INPUT'||e.target.tagName==='TEXTAREA'||e.target.tagName==='SELECT')return;
+    if(e.target.tagName==='INPUT'||e.target.tagName==='TEXTAREA'||e.target.tagName==='SELECT'
+       ||e.target.isContentEditable||e.ctrlKey||e.altKey||e.metaKey)return;
     const viewerOpen = !document.getElementById('viewer-overlay').classList.contains('hidden');
     if(viewerOpen){
         if(e.key==='Escape') closeViewer();
@@ -823,7 +950,14 @@ document.addEventListener('keydown',function(e){
         else if(e.key==='0') viewerFit();
         else if(e.key==='1') viewerActual();
     } else {
-        if(e.key==='Escape') closeSegmentPlayer();
+        if(e.key==='Escape'){ closeSegmentPlayer(); return; }
+        if(!document.getElementById('segment-player').classList.contains('hidden'))return;
+        let handled=false;
+        if(e.key==='ArrowLeft'||e.key==='PageUp'||e.key==='p'||e.key==='P') handled=pageNav(-1);
+        else if(e.key==='ArrowRight'||e.key==='PageDown'||e.key==='n'||e.key==='N') handled=pageNav(1);
+        else if(e.key==='Home') handled=pageNav(0,'first');
+        else if(e.key==='End') handled=pageNav(0,'last');
+        if(handled){ e.preventDefault(); }
     }
 });
 
@@ -955,5 +1089,6 @@ switchTab('search');
       console.log('[reconcile] 独立补丁已加载，容器自动容错已启用');
     })();
     </script>
+    <script src="/static/llm-config.js"></script>
 </body>
 </html>

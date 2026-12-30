@@ -1,0 +1,44 @@
+{
+  "args": {
+    "backend": "cpu",
+    "n": 240000,
+    "d": 768,
+    "queries": 16,
+    "topk": 100,
+    "batchsize": 8,
+    "chunk_rows": 16384,
+    "gpu_ratio": 0.7,
+    "gpu_dtype": "fp32",
+    "prefilter_ratio": 1.0,
+    "workers": 2,
+    "repeat": 1,
+    "quick": false,
+    "json": "/data/workspace/similarity_bench_240k.json"
+  },
+  "results": {
+    "批量 GEMM bs=1": {
+      "p50_ms": 315.7,
+      "p95_ms": 315.7,
+      "queries_per_s": 50.7,
+      "recall@k": 0.999375
+    },
+    "批量 GEMM bs=8": {
+      "p50_ms": 135.51,
+      "p95_ms": 135.51,
+      "queries_per_s": 118.1,
+      "recall@k": 1.0
+    },
+    "批量 GEMM bs=16": {
+      "p50_ms": 102.1,
+      "p95_ms": 102.1,
+      "queries_per_s": 156.7,
+      "recall@k": 1.0
+    },
+    "分片 GEMM chunk=16384 workers=2": {
+      "p50_ms": 178.26,
+      "p95_ms": 178.26,
+      "queries_per_s": 89.8,
+      "recall@k": 1.0
+    }
+  }
+}

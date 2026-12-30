@@ -1,6 +1,6 @@
 # app/modules/search/router.py
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
 
 from app.core.config import settings
@@ -72,7 +72,16 @@ class SmartSearchRequest(BaseModel):
     image: str | None = None
     face_image: str | None = None
     enable_rag: bool = False
-    top_k: int = 20
+    top_k: int = Field(20, ge=1, le=10000)   # 与 SearchRequest / 管理面板召回上限同界
+    # 以下为纯新增可选字段：默认 None 时行为与改造前逐字段相同。
+    filters: dict | None = None
+    per_asset_limit: int | None = None
+    face_granularity: str | None = None
+    fold: dict | None = None
+    # LLM 选择（智能模式用）：不指定时用配置页/环境变量的默认池
+    llm_provider: str | None = None
+    llm_model: str | None = None
+    llm_base_url: str | None = None
 
 
 def get_cognitive_service(request: Request) -> CognitiveService | None:
@@ -80,24 +89,42 @@ def get_cognitive_service(request: Request) -> CognitiveService | None:
     return CognitiveService(pool) if pool else None
 
 
+def cognitive_for(request: Request, req: "SmartSearchRequest") -> CognitiveService | None:
+    """按页面选择的 provider/model/base_url 取池；未选择时走默认池（行为不变）。"""
+    from app.core import llm_manager as lm
+    pool = lm.get_pool_for(request.app, req.llm_provider, req.llm_model, req.llm_base_url)
+    return CognitiveService(pool) if pool else None
+
+
 @router.post("/smart_search")
 async def smart_search(
     req: SmartSearchRequest,
+    request: Request,
     broker: Broker = Depends(get_broker),
-    cog: CognitiveService | None = Depends(get_cognitive_service),
+    cog_default: CognitiveService | None = Depends(get_cognitive_service),
 ):
     """意图识别 → 动态调权 → 检索 → (可选) RAG 总结"""
+    cog = cognitive_for(request, req) if any(
+        [req.llm_provider, req.llm_model, req.llm_base_url]) else cog_default
     if not cog:
         raise HTTPException(503, detail={"code": "llm_not_ready",
                                          "detail": "LLM Pool 未初始化"})
     try:
         plan = await cog.aanalyze(req.text or "", has_image=bool(req.image))
-        enhanced = cog.build_search_request(plan, {
+        original_req = {
             "semantic_text": req.text,
             "visual_image": req.image,
             "face_image": req.face_image,
             "top_k": req.top_k,
-        })
+        }
+        # 仅在显式传入时透传；None 时与改造前的 dict 完全一致
+        for key, value in (("filters", req.filters),
+                           ("per_asset_limit", req.per_asset_limit),
+                           ("face_granularity", req.face_granularity),
+                           ("fold", req.fold)):
+            if value is not None:
+                original_req[key] = value
+        enhanced = cog.build_search_request(plan, original_req)
         result = await broker.run(enhanced)
 
         ai_summary = None
