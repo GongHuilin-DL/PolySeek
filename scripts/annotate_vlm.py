@@ -13,10 +13,18 @@
   python scripts/annotate_vlm.py --import-only          # 预览要写入的建议
   python scripts/annotate_vlm.py --apply                # 写入 proposed 建议
   python scripts/annotate_vlm.py --fill-queries         # 填 P1 查询文本
+  python scripts/annotate_vlm.py --path-prefix D:/media/newset --only-missing \
+      --tag-vocab sqlite --tag-vocab-save               # 新子数据集：复用库内已有标签词表
 
 断点续跑：结果以 JSONL 追加写缓存（默认 MS_DATA_DIR/annot/vlm_cache.jsonl），
 每个「组」完成即刻 flush；只跳过 status=ok 的 asset_id，失败/被拦截下次自动重试；
 --cache-skip-status 可永久跳过某些状态；--only-missing 按已写入的 AI 建议二次过滤。
+
+新子数据集：用 --path-prefix 把范围限定到新目录（可重复/逗号分隔），
+--only-missing 只推理还没建议的资产，缓存里 status=ok 的旧资产自动跳过。
+--tag-vocab {sqlite,stats,cache,file} 会把库内已有标签按频数取 Top N 注入
+VLM prompt，让新数据的标签向既有词表收敛（默认 none=prompt 逐字不变）；
+--tag-vocab-save 另存词表到 annot/tag_vocab.json 便于审查与复用。
 
 批量推理：--batch-size N（默认 16）定义每组图片数；
 --batch-request（默认随 N>1 开启）把 N 张图合并为一次 HTTP 请求（返回 JSON 数组），
@@ -62,7 +70,7 @@ from app.core.vlm_backends import (
     BackendFatal, ContentBlocked,
 )
 from app.infra.db import SessionLocal
-from app.infra.models import Asset, AnnotationSuggestion
+from app.infra.models import Asset, AssetTag, AnnotationSuggestion
 
 # S2：缓存目录跟随 MS_DATA_DIR（settings.annot_dir）；sweep.bat 显式传 --cache 时不受影响
 CACHE_DIR = settings.annot_dir
@@ -185,6 +193,39 @@ def load_runtime_config(args) -> dict:
             "proxy": proxy, "proxies": per, "no_proxy": no_proxy}
 
 
+def load_tag_vocab(args) -> list[str]:
+    """可选受控词表：默认 --tag-vocab none → 空 list，prompt 与历史逐字一致。
+
+    数据源：
+      sqlite 库内 tags 表按资产频数；stats  tag_stats.json；
+      cache  本轮 vlm_cache.jsonl 里 status=ok 的标签；file  自定义 JSON/词表文件。
+    """
+    src = getattr(args, "tag_vocab", "none") or "none"
+    if src == "none":
+        return []
+    # 延迟导入：验证脚本用 stub 注入加载本模块时，真实 admin 包不可用；
+    # 词表只是可选增强，任何导入/读取失败都退回「无词表」，绝不阻断标注。
+    try:
+        from app.modules.admin import tag_stats as tag_stats_mod
+    except Exception as e:
+        print(f"[tag-vocab] 词表模块不可用，跳过: {type(e).__name__}: {e}")
+        return []
+    words, origin = tag_stats_mod.build_vocab(
+        src, limit=getattr(args, "tag_vocab_limit", 120),
+        cache=getattr(args, "cache", None),
+        stats_file=getattr(args, "tag_vocab_file", None))
+    print(f"[tag-vocab] 来源 {origin} | 词表 {len(words)} 个"
+          + (f" | 示例 {', '.join(words[:8])}" if words else "（数据源为空，prompt 保持原样）"))
+    if not words:
+        return []
+    if getattr(args, "tag_vocab_save", False):
+        try:
+            print(f"[tag-vocab] 已保存 → {tag_stats_mod.write_vocab(words, origin)}")
+        except OSError as e:
+            print(f"[WARN] 词表保存失败（不影响标注）: {type(e).__name__}: {e}")
+    return words
+
+
 def make_pool(args, cfg: dict | None = None) -> VlmPool:
     cfg = cfg or load_runtime_config(args)
     env_providers = [x.strip() for x in os.getenv("VLM_PROVIDERS", "").split(",") if x.strip()]
@@ -198,12 +239,59 @@ def make_pool(args, cfg: dict | None = None) -> VlmPool:
           if (cfg["proxy"] or cfg["proxies"] or ps.env_proxy()) else ""
     print(f"后端 {providers} | models={cfg['models']} | base_urls={cfg['base_urls']} "
           f"| rpm={rpms}{pxy}")
+    extra = {}
+    vocab = load_tag_vocab(args)
+    if vocab:                      # 空词表不传 kwarg → 与历史调用逐字一致
+        extra["tag_vocabulary"] = vocab
     return build_pool(providers, cfg["models"], cfg["base_urls"], rpm=rpms,
                       api_keys=cfg["api_keys"], provider_specs=cfg["provider_specs"],
                       proxy=cfg["proxy"], proxies=cfg["proxies"], no_proxy=cfg["no_proxy"],
                       concurrency_hint=args.concurrency, max_side=args.max_side,
                       jpeg_quality=args.jpeg_quality, timeout=args.timeout,
-                      max_retries=args.max_retries)
+                      max_retries=args.max_retries, **extra)
+
+
+def _canon(s) -> str:
+    """路径规范化键；stub 注入加载时退回简易实现。"""
+    try:
+        from app.core.fs_walk import canon
+        return canon(s)
+    except Exception:
+        v = str(s).replace("\\", "/")
+        return v.lower() if os.name == "nt" else v
+
+
+def _prefixes(args) -> list[str]:
+    """--path-prefix 可重复、可逗号分隔；统一成 canon 的目录前缀（带尾斜杠）。
+
+    DB 里 asset.file_path 是 ingest() 用 `p.resolve().as_posix()` 存的**绝对真实
+    路径**，而命令行常传相对路径（如 `%MS_DATA_DIR%\\samples\\newset`）。
+    因此必须 resolve 成同一口径，否则相对前缀永远匹配不上，静默返回 0 个资产。
+    目录链接/junction 也会被 resolve 到目标侧，与 DB 口径一致。
+
+    **两个口径都保留**：Windows 的 Path.resolve() 走 `_getfinalpathname`，
+    会把 8.3 短名（如 `GONGH~1`）展开成长名、并把链接目标侧化；
+    而历史数据、手工导入或外部写入的 DB 行可能是未展开的字面路径。
+    只用 resolved 前缀会让这类资产被静默漏标，只用字面前缀又会漏掉
+    resolve 后的正式入库路径，因此两者都作为同一目录的等价拼写加入。
+    """
+    raw = getattr(args, "path_prefix", None) or []
+    out = []
+    for item in raw:
+        for x in str(item).split(","):
+            s = str(x).strip().replace("\\", "/").rstrip("/")
+            if not s:
+                continue
+            literal = _canon(s)
+            resolved = None
+            try:
+                resolved = _canon(Path(s).resolve().as_posix())
+            except (OSError, RuntimeError) as e:
+                print(f"[WARN] --path-prefix 无法解析 {s}: {type(e).__name__}: {e}，按字面匹配")
+            for p in (resolved, literal):
+                if p:
+                    out.append(p + "/")
+    return list(dict.fromkeys(out))
 
 
 def pick_assets(args):
@@ -215,6 +303,14 @@ def pick_assets(args):
         if args.asset_id:
             want = set(args.asset_id)
             assets = [a for a in assets if a.asset_id in want]
+        prefs = _prefixes(args)
+        if prefs:
+            # 精确到目录边界：.../newset 不能误命中 .../newset2
+            assets = [a for a in assets
+                      if any(_canon(a.file_path).startswith(p) for p in prefs)]
+        if getattr(args, "skip_tagged", False):
+            tagged = set(s.execute(select(AssetTag.asset_id).distinct()).scalars().all())
+            assets = [a for a in assets if a.asset_id not in tagged]
         if args.only_missing:
             have = {r for r in s.execute(select(AnnotationSuggestion.asset_id)
                                          .where(AnnotationSuggestion.source == "ai")).scalars().all()}
@@ -717,6 +813,18 @@ def _run():
     ap.add_argument("--max-retries", type=int, default=3)
     ap.add_argument("--force", action="store_true", help="忽略缓存强制重算")
     ap.add_argument("--only-missing", action="store_true")
+    ap.add_argument("--path-prefix", action="append", default=[],
+                    help="只标注指定目录前缀下的资产，可重复/逗号分隔（新子数据集用）")
+    ap.add_argument("--skip-tagged", action="store_true",
+                    help="跳过已有 asset_tags 的资产（避免与 --only-missing 的口径差）")
+    ap.add_argument("--tag-vocab", choices=["none", "sqlite", "stats", "cache", "file"],
+                    default="none",
+                    help="把库内已有标签作为受控词表注入 VLM prompt（默认 none=行为不变）")
+    ap.add_argument("--tag-vocab-limit", type=int, default=120, help="词表最多取多少个高频标签")
+    ap.add_argument("--tag-vocab-file", type=Path, default=None,
+                    help="--tag-vocab file 的词表路径，或 stats 的 tag_stats.json 路径")
+    ap.add_argument("--tag-vocab-save", action="store_true",
+                    help="把本次词表保存到 MS_DATA_DIR/annot/tag_vocab.json")
     ap.add_argument("--max-tags", type=int, default=6)
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--import-only", action="store_true")

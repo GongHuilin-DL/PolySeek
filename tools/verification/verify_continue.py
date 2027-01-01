@@ -124,12 +124,35 @@ if HAS_DEPS:
 
     print("=== 3. pull_model 错误可读 / 成功路径 ===")
     class H(http.server.BaseHTTPRequestHandler):
+        # 原来用默认 HTTP/1.0 且不发 Content-Length，服务端写完 body 立刻 close；
+        # Windows 上 httpx.iter_bytes() 会读到 WSAECONNABORTED(10053) → ReadError，
+        # 把真实 404 与响应体一起吞掉。改为 HTTP/1.1 + Content-Length + Connection: close，
+        # 客户端按长度精确读取，不再依赖 EOF，跨平台都能拿到完整响应。
+        protocol_version = "HTTP/1.1"
         code = 404
         def do_POST(self):
-            self.send_response(H.code); self.end_headers()
-            self.wfile.write(b'{"error":"model not found"}' if H.code != 200 else b'{"status":"success"}')
+            # ★ 根因修复：旧桩完全不读请求体就回响应并 close。Windows 关闭
+            #   「接收缓冲区还有未读数据」的 socket 会发 RST，客户端 httpx.stream()
+            #   在响应头到达前就撞上 WSAECONNABORTED(10053)，连 404 都拿不到。
+            #   先按 Content-Length 把请求体读完，再回响应，服务端 close 才是干净 FIN。
+            n = int(self.headers.get("Content-Length", "0") or 0)
+            if n:
+                self.rfile.read(n)
+            payload = (b'{"error":"model not found"}' if H.code != 200
+                       else b'{"status":"success"}')
+            self.send_response(H.code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(payload)
+            self.wfile.flush()
+            self.close_connection = True
         def log_message(self, *a): pass
-    srv = socketserver.TCPServer(("127.0.0.1", 0), H)
+    class S(socketserver.TCPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+    srv = S(("127.0.0.1", 0), H)
     port = srv.server_address[1]
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
@@ -141,11 +164,66 @@ if HAS_DEPS:
         H.code = 200
         r = lm.pull_model("ollama-native", "qwen2.5vl:7b")
         check("200 成功路径不受影响", r.get("ok") is True and "success" in r.get("detail", ""), str(r))
+        H.code = 404                 # 恢复，避免后续异常用例被 200 桩污染
         check("空模型名被拒", lm.pull_model("ollama-native", "").get("ok") is False)
+        # Windows 10053 类「连接被本机中止」：即使服务端提前 RST，错误也必须可读，
+        # 不能只抛裸 ReadError/WinError 堆栈（产品侧已加 httpx.HTTPError 兜底）。
+        try:
+            import httpx
+            from unittest import mock
+            def _abort(*a, **kw):
+                raise httpx.ReadError("[WinError 10053] 你的主机中的软件中止了一个已建立的连接。")
+            # 同时让探测也失败，稳定覆盖「可读兜底」分支；探测成功的时序由 ③ 覆盖
+            with mock.patch.object(lm.httpx, "stream", side_effect=_abort), \
+                 mock.patch.object(lm.httpx, "post", side_effect=_abort):
+                rr = lm.pull_model("ollama-native", "no-such-model")
+            check("连接中止时错误可读（不暴露裸 ReadError 堆栈）",
+                  rr.get("ok") is False and "拉取失败" in rr.get("error", "")
+                  and "no-such-model" in rr.get("error", ""), str(rr))
+            # 更贴近 Windows 10053 的真实时序：响应头（404）已到，iter_bytes() 读 body
+            # 中途连接被中止 —— 状态码与已读片段都必须保留下来。
+            class _BrokenStream:
+                status_code = 404
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+                def iter_bytes(self):
+                    yield b'{"error":"model not'
+                    raise httpx.ReadError("[WinError 10053] 你的主机中的软件中止了一个已建立的连接。")
+            with mock.patch.object(lm.httpx, "stream", return_value=_BrokenStream()):
+                rr2 = lm.pull_model("ollama-native", "no-such-model")
+            check("连接中止且响应头已到时仍保留 HTTP 404",
+                  rr2.get("ok") is False and "HTTP 404" in rr2.get("error", "")
+                  and "model not" in rr2.get("error", ""), str(rr2))
+            # ③ 最贴近 Windows 10053 的真实时序：httpx.stream() 自身在响应头
+            #    到达前就抛 ReadError（resp 始终为 None）。产品侧须用新连接
+            #    非流式探测取回真实的 HTTP 404 与响应体。
+            class _ProbeResp:
+                status_code = 404
+                text = '{"error":"model not found"}'
+            with mock.patch.object(lm.httpx, "stream", side_effect=_abort), \
+                 mock.patch.object(lm.httpx, "post", return_value=_ProbeResp()):
+                rr3 = lm.pull_model("ollama-native", "no-such-model")
+            check("stream 阶段即中止时探测取回 HTTP 404",
+                  rr3.get("ok") is False and "HTTP 404" in rr3.get("error", "")
+                  and "model not found" in rr3.get("error", ""), str(rr3))
+        except Exception as e:
+            check("连接中止时错误可读", False, f"{type(e).__name__}: {e}")
     finally:
         srv.shutdown()
 else:
     skip("pull_model 冒烟", "缺依赖")
+
+# 契约：兜底分支必须留在代码里（防止后续重构把状态码/可读错误又弄丢）
+lmc = (ROOT / "app/core/llm_manager.py").read_text(encoding="utf-8")
+check("pull_model 保留 HTTPError 状态码兜底",
+      "except httpx.HTTPError as e:" in lmc and 'getattr(resp, "status_code", None)' in lmc)
+check("pull_model 保留 stream 阶段中止的非流式探测",
+      "def _probe_pull_error(" in lmc and "httpx.post(" in lmc
+      and "_probe_pull_error(base, model, cfg, provider, e)" in lmc
+      and "timeout=10.0" in lmc)
+check("测试桩先读完请求体再回响应（Windows RST 根因）",
+      'self.rfile.read(n)' in (ROOT / "tools/verification/verify_continue.py")
+      .read_text(encoding="utf-8"))
 
 print("=== 4. do_apply 大库分块去重（真实 SQLite） ===")
 if HAS_DEPS:
@@ -230,10 +308,22 @@ print("=== 6. 既有验证脚本全量回归 ===")
 for rel in ("tools/verification/verify_llm_frontend.py",
             "tools/verification/verify_audit_round.py",
             "tools/verification/verify_proxy.py",
+            "tools/verification/verify_similarity_stage0.py",
             "tools/verification/verify_round.py",
             "tools/verification/verify_e2e.py",
             "tools/verification/verify_providers.py",
-            "tools/verification/verify_ort_gpu.py"):
+            "tools/verification/verify_ort_gpu.py",
+            "tools/verification/verify_compact_plan.py",
+            "tools/verification/verify_data_safety.py",
+            "tools/verification/verify_ingest_disk.py",
+            "tools/verification/verify_ingest_review.py",
+            "tools/verification/verify_ingest_bugs.py",
+            "tools/verification/verify_compact_report.py",
+            "tools/verification/verify_embed_diag.py",
+            "tools/verification/verify_tag_features.py",
+            "tools/verification/verify_shift_vocab_review.py",
+            "tools/verification/verify_tab_auto.py",
+            "tools/verification/verify_node_tag_rules.py"):
     import subprocess
     # Windows CMD 默认 cp936/gbk：子进程 stdout 是 pipe 时会继承 locale 编码，
     # 打印 ✓/→ 会 UnicodeEncodeError；父进程 text=True 也按 locale 解码。

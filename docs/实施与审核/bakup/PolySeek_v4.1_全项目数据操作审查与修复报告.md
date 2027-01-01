@@ -1,0 +1,227 @@
+# PolySeek v4.1 全项目数据操作审查与修复报告
+
+> 审查日期：2026-12-31　审查范围：`app/` 全部业务代码、`scripts/` 全部运维/入库/清理脚本、
+> `tools/verification/` 验证体系，以及上一轮交付的**路线 B 原地整理**全套内容。
+> 硬约束（用户本轮明确）：**整理时对于本地原文件缺失（可能删除、移动、重命名等）的数据默认保留**；
+> 同时维持路线 B 的 4 条约束（不影响已走完/未走完入库流程的数据、不影响入库/检索/其它功能、
+> Ctrl+C / 点 X / 关机注销等异常中断不影响数据库）。
+
+---
+
+## 一、结论摘要
+
+审查覆盖 175 个 `.py`（本轮修复后 176 个），逐条走查所有写路径（SQLite 事务、LanceDB
+`merge_insert/delete/optimize/cleanup_old_versions/compact_files/drop_table`、磁盘 `unlink/rmtree`、
+触发器置位、投影同步、看门狗补扫、批量审批、入库替换语义），共确认 **13 个问题**，全部已修复：
+
+| 类别 | 数量 | 代表问题 |
+|---|---:|---|
+| 数据丢失 / 事务顺序 | 4 | 视频重入库"先删旧帧后算"、删除时文件先于 commit、commit 失败无向量补偿、看门狗补扫默认自动删除 |
+| 投影漂移（检索漏召回） | 3 | `approve_all_ai` 触发器读回失败、人脸表投影未同步、多处单表 propagator |
+| 违反"原文件缺失默认保留" | 3 | `probe_media --purge`、`cleanup_orphan_assets` 交互即删、`reingest_videos` 缺失文件处理 |
+| 大库内存/隔离/兼容性 | 3 | `to_pandas()` 全表拉 768 维向量、报告硬编码 `data/`、破坏性脚本无确认、旧 SDK `table_names()` |
+
+**默认行为变化（重要，均已显式化）**：
+
+| 命令 | 修复前 | 修复后 |
+|---|---|---|
+| `python scripts/run_watcher.py` | 补扫默认自动删除"疑似已删"资产 | **默认只补入库、原文件缺失一律保留**；需 `--rescan-delete` 显式开启，且仍需逐条 stat 复核 |
+| `python scripts/cleanup_orphan_assets.py` | 交互输入 `yes` 即删 | **默认只读预览**；需显式 `--apply` |
+| `python scripts/probe_media.py --purge` | 把"文件不存在"一并清除 | **只清理解码损坏但文件仍存在**的资产；需 `--purge-missing` 才碰缺失文件资产 |
+| `python scripts/fix_face_vectors.py` | 直接 `drop_table` + `rmtree` | **默认预览**；需 `--apply` + 输入 `yes`，物理清理另需 `--purge-physical` |
+| `python scripts/compact_lancedb.py --step inspect` | `ensure_*_table` 可能建表 | **只读 `open_table`**；绝不建表/改 schema；`--check-files` 只做只读统计 |
+
+数据库 schema、向量表结构、触发器、既有 API、CLI 绝大多数默认参数一字未改；
+新增运行态文件仅 `MS_DATA_DIR/compact_state.json` 与 `compact_reports/`（均在 `MS_DATA_DIR` 下、不进 `lancedb/`）。
+
+---
+
+## 二、逐项问题、根因与修复
+
+### B1 `approve_all_ai.py`：批量批准后资产检索不到（严重，真实复现）
+
+**复现**（真实 SQLite + 真 LanceDB）：`annotate_vlm.do_apply` 的建议写入顺序是
+`description` 先、`tag` 后；`approve_all_ai` 循环处理时，`description` 分支先把 `Asset` 载入
+identity map（此时 `is_searchable=0`），随后 `tag` 分支触发 `trg_asset_tags_ai` 在**数据库层**
+把 `is_searchable` 置 1。`SessionLocal` 为 `expire_on_commit=False`，`s.commit()` 后 `s.get()`
+命中旧缓存对象 → 投影目标值仍是 `False` → `media_vectors.is_searchable=False`，
+而 SQLite 为 `True`。检索 `base_where` 恒含 `is_searchable = true`，资产永久漏召回。
+
+实测输出：`CAPTURED {"a1": {"tags": ["cat"], ..., "is_searchable": false}}`，
+最终 `sqlite=True, media=False, tags=['cat']`。
+
+**修复**：`s.commit()` 后 `s.expire_all()`，让后续读取从数据库重新加载触发器置位后的真实值；
+并补注释固化根因。验证：`CAPTURED ... is_searchable: true`，media/face 两表均 `True` + `tags=['cat']`。
+
+### B2 人脸表投影长期漂移（严重）
+
+`sync_projection` / `sync_projections` 只作用于 `media_vectors`。检索的 `base_where` 与
+人脸 F 通道同样受 `is_searchable`/`tags` 约束：批准标签后 `face_vectors` 保持旧值
+（漏召回），`soft` 隐藏后虽 `__sync_hidden_projection` 已处理两表，但其它路径仍单表。
+
+**修复**：在 `app/infra/lancedb_client.py` 新增 `sync_projection_all(media_tbl, face_tbl, ...)` 与
+`sync_projections_all(...)`（逐表复用原函数、独立分块与漂移检测，`face_tbl=None` 精确退化为原行为）；
+接入 `approve_all_ai.py`、`app/core/ingest.py`（逐资产 skip 分支 + 批量 `proj_updates`）、
+`app/modules/annotation/service.py::build_index_propagator`、`app/modules/admin/router.py`、
+`app/core/watcher.py::AnnotationWorker`、`scripts/run_watcher.py`、
+`app/workers/bootstrap.py`、`scripts/repair_searchable.py`、`scripts/resync_projection.py`。
+
+### B3 投影回写全量对账只覆盖 media 表
+
+`resync_projection.py` 原本只对 `media_vectors` 做漂移检测/回写，且末尾 `optimize` 只做一张表。
+**修复**：抽出 `_resync_table(tbl, label, ...)` 对两张表分别跑（只读 6 个标量列，向量原样回写），
+`--apply` 后对两张表分别 `maybe_optimize`。**脚本不 stat 本地原文件、不删任何行**。
+
+### B4 `delete_asset`：不可逆文件删除早于 SQLite commit，且无向量补偿（严重）
+
+原实现顺序：`media_tbl.delete` → `face_tbl.delete` → `p.unlink()`（删磁盘文件）→ `s.delete(a)` →
+`s.commit()`。一旦 commit 失败（FK、磁盘、锁），SQLite 回滚而向量与磁盘文件已永久消失。
+
+**修复**：① 向量删除前 `_backup_vector_rows()` 备份两表完整行；② commit 失败
+`_restore_vector_rows()` 补偿写回后再抛异常；③ `file_to_unlink` 只登记路径，**在
+`s.commit()` 成功之后**才 `unlink()`；删不掉只留孤儿文件，不破坏 DB/向量一致性。
+`pytest tests/test_admin.py` 4 项全绿（含 `test_index_file_removes_all_and_audits`）。
+
+### B5 看门狗补扫默认自动删除，违反"原文件缺失默认保留"（严重）
+
+`WatchService(rescan_delete=True)` 默认开启；`rescan()` 把"扫描差集 `known-found`"直接
+提交 `delete` 事件。移动/重命名过程中、junction 未覆盖、扫描 `max_depth`/扩展名限制、
+外置盘临时掉线都会造成"扫不到但文件仍在" → 误删资产（还可能连带删磁盘文件，默认
+`delete_policy="index_file"`）。
+
+**修复**：默认改为 `rescan_delete=False`；`run_watcher.py` 改为需显式 `--rescan-delete`
+（`--no-rescan-delete` 保留为兼容参数）；即便显式开启，也新增 **`stat_confirmed` 逐条
+`Path(...).is_file()` 复核**，只有"扫描差集 ∩ stat 确认不存在"才提交删除；stat 本身异常按保留处理；
+原有"空扫描不删 / 数量上限"护栏保留并对 `stat_confirmed` 生效。
+
+### B6 `probe_media.py --purge` 把"文件不存在"当成损坏资产清除
+
+**修复**：定义 `MISSING_REASON="文件不存在"`；`--purge` 候选默认排除该原因，仅清理
+"文件仍存在但解码损坏"的资产；需 `--purge-missing` 才纳入。同时：报告输出改为
+`<MS_DATA_DIR>/eval/bad_media.json`（隔离目录，不再硬编码 `data/`）、双表向量清理、
+先提交 SQLite 级联删除再删向量、走 `script_guard()`、磁盘文件永不删除。
+
+### B7 `cleanup_orphan_assets.py` 交互即删、且漏删向量行
+
+**修复**：默认只读预览（打印前 10 条 + "默认保留"声明），需显式 `--apply`；
+`--apply` 时同步删 `media_vectors` 与 `face_vectors`，避免 F 通道幽灵人脸；先 SQLite commit
+再做不可逆向量删除；走 `script_guard()`。
+
+### B8 `reingest_videos.py` 先删旧帧后抽帧（数据丢失）
+
+原 `process_video` 第 3 步就 `tbl.delete(f"asset_id = ...")`，第 4 步 `cv2.VideoCapture`
+打不开（或文件在处理间被移走）直接 `return 0` → **已有向量被清空**。
+
+**修复**：开头 `is_file()` 检查，缺失直接跳过且保留已有向量；删除旧行移到 `rows` 全部算完
+且非空之后（与 `app/core/ingest.py::_video_rows` 同款"先算完再删旧行"）；无帧则保留原行；
+`main` 走 `script_guard()`，视频边界 `checkpoint`。
+
+### B9 清理类脚本只删 media 表 / 整表拉向量
+
+- `dedup_assets.py`：原 `tbl.to_pandas().groupby("asset_id")` 把 768 维向量全表读入内存；
+  改为只读 `["asset_id"]` 列 `Counter` 计数；双表删除、先 commit 再删向量、`script_guard()`。
+- `cleanup_orphan_frames.py`：原 `to_pandas()` 全表 + 每个孤儿一次全表 `df[...]`；
+  改为只读 1 列计数、逐孤儿 1 次 `tbl.delete`、交互确认容错、`script_guard()`。
+- `cleanup_orphan_frames.py` / `dedup_assets.py` / `probe_media.py` / `cleanup_orphan_assets.py`
+  统一补齐两表向量清理，避免只删一半留下可召回的幽灵数据。
+
+### B10 破坏性"重置"工具缺确认、API 不兼容
+
+- `fix_face_vectors.py`：`db.table_names()` 在 0.41.0 系列可能不可用 → 改用项目兼容
+  `list_table_names(db)`；默认预览、需 `--apply` + 输入 `yes`；`shutil.rmtree` 改为仅在
+  `--purge-physical` 且严格限定 `<data_dir>/lancedb/face_vectors.lance` 直接子目录时执行；
+  走 `script_guard()` / checkpoint。
+- `force_reset_face_vectors.py`：路径收敛到 `settings.lancedb_dir`，只删该目录直接子目录、
+  名字含 `face` 的项；确认输入容错；`script_guard()` + checkpoint。
+- 两者均明确声明：不触碰 `assets`/标签/建议/`media_vectors`，本地原文件缺失数据默认保留。
+
+### B11 worker / 管理端 propagator 单表
+
+`app/workers/bootstrap.py` 原 `build_index_propagator(SessionLocal, tbl)`，
+**修复**为传入 `ftbl`；`app/modules/admin/router.py::get_annotation_service`、
+`app/core/watcher.py::AnnotationWorker`、`scripts/run_watcher.py` 同步注入。
+`AnnotationService` 的 propagator 用**新 session** 读取，天然拿到触发器置位后的真实值，无 B1 缓存问题。
+
+### B12 `repair_searchable.py` 只同步 media 表
+
+**修复**：`sync_projection_all(tbl, ftbl, ...)`；保留"只处理文件真实存在的资产"（缺失跳过即保留）
+语义；补 `script_guard()`。
+
+### B13 原地整理脚本自身复核与加固（含上一轮交付物）
+
+上一轮四步顺序 `cleanup → compact → reclaim → verify` 经真实链路复测仍成立
+（首次 cleanup `data_files_removed=0`，reclaim 才回收 compact 后的旧 data files）。本轮针对
+"原文件缺失默认保留"与"不影响数据库"再做加固：
+
+- **只读打开表**：`ensure_media_table/ensure_face_table` 会从 import 中移除，改为
+  `_open_table(db, name)`（`list_table_names` + `db.open_table`），**整理脚本绝不建表/改 schema**；
+- **绝不删除任何行**：AST 校验脚本内无任何 `.delete()` 调用；只做 `cleanup_old_versions(0)`
+  与 `compact_files()`，仍不设 `delete_unverified=True`；
+- **新增 `missing_file_stats()`**：只读统计本地原文件缺失的资产数与样例，写进 `inspect.json`
+  的 `missing_file_stats`；`local_file_policy` 明确声明"一律保留、绝不用于删除"；
+  `--check-files` 才做该只读统计（默认连 stat 都不做）；
+- `inspect` 打印保留声明；`fingerprint/verify/one_table/write_step` 全部改用只读打开；
+- 原 4 条安全保证不变：原子 manifest、`script_guard` 4 秒宽限、三处 checkpoint、显式
+  `--i-have-stopped-all-writers`、psutil 进程扫描、compact 前空闲 ≥2 GB 护栏、幂等状态文件。
+
+---
+
+## 三、全局数据操作约定（已固化到代码与验证）
+
+1. **本地原文件缺失默认保留**：删除/移动/重命名/外置盘临时掉线都不构成删除依据；
+   任何自动删除必须同时满足「显式开关」+「逐条 stat 复核」+「数量上限」+「空扫描保护」。
+2. **双表一致性**：`media_vectors` 与 `face_vectors` 共享同一份 SQLite 权威投影
+   （`tags / duration / has_mosaic / is_searchable`），任何投影写入/删除都作用于两张表。
+3. **事务顺序**：SQLite commit → 不可逆磁盘文件删除；向量删除备份 + commit 失败补偿；
+   重算类替换一律"新数据全部算完再删旧行"。
+4. **原地整理只做物理整理**：不写行值、不 stat 原文件用于删除、不建表、不改索引集合、
+   不动 `MS_DATA_DIR` 之外的任何文件。
+
+---
+
+## 四、验证记录（全部可重复运行）
+
+| 验证 | 结果 |
+|---|---|
+| `python -m pytest -q` | **87 passed, 2 skipped** |
+| `tools/verification/verify_continue.py` | **43 / 43**（串联 10 套回归，含新增 `verify_compact_plan.py`、`verify_data_safety.py`） |
+| `tools/verification/verify_data_safety.py`（本轮新增） | **89 / 89**（静态契约 + 真 SQLite/真 LanceDB 功能验证） |
+| `tools/verification/verify_compact_plan.py` | **42 / 42** |
+| `tools/verification/verify_similarity_stage0.py` | **84 / 84** |
+| `compact_lancedb.py --step all --i-have-stopped-all-writers` 端到端 | `fragments 30 → 1`；`verify` **29 / 29**（含 face_vectors 指纹） |
+| 幂等重跑 | `cleanup/compact/reclaim` 全部登记跳过，`verify` 仍 29/29 |
+| 中断模拟（SIGTERM） | `rows=120, versions=1, fragments=1`，检索接口可用 |
+| 未确认停写入 | 写操作被拒绝（退出码 2） |
+| 原文件缺失保留真库验证 | `cleanup_orphan_assets` 预览 → 2 资产/1 建议/两表各 2 行全保留；`probe_media --purge` → 仅清理解码损坏资产，"gone" 资产及其建议/两表向量行全部保留，磁盘损坏文件未删 |
+| `approve_all_ai` 真库验证 | `sqlite=media=face=True, tags=['cat']`（B1/B2 修复生效） |
+| GBK 模拟（`PYTHONIOENCODING=gbk`） | `verify_llm_frontend.py` / `verify_audit_round.py` 退出码 0 |
+| 全项目 `.py` 编译 / SyntaxWarning 扫描 | 176 个，0 失败、0 告警（附带清理 `scripts/mine_visual_tags_v2.py` 模块注释中的 `H:\project` 非法转义） |
+
+---
+
+## 五、行为变化与操作提示
+
+1. 若你确实需要看门狗自动清理已删除资产，命令改为
+   `python scripts/run_watcher.py ... --rescan-delete`（仍会逐条 stat 复核，且受
+   `--rescan-delete-limit` 限制）；其它场景一律保留。
+2. 清理僵尸资产：`python scripts/cleanup_orphan_assets.py --apply`；
+   只预览用不带参数的版本。`probe_media.py` 需显式 `--purge-missing` 才会清理缺失文件路径的记录。
+3. 原地整理新增只读统计：`python scripts/compact_lancedb.py --step inspect --check-files`，
+   结果在 `%MS_DATA_DIR%\compact_reports\inspect.json` 的 `missing_file_stats`，**仅报告不删除**。
+4. 路线 B 四步命令不变（见《PolySeek_v4.1_原地整理路线B_操作流程与性能评估.md》），
+   整理前后仍用 `--step fingerprint` / `--step verify` 做等价性比对，
+   性能评估仍用 `stage0_lance_baseline.py --full --repeat 2` + `compare_compact.py`。
+
+---
+
+## 六、交付物
+
+- `PolySeek完整项目.zip`：修复后的完整项目（含 `docs/实施与审核/` 归档文档、
+  `scripts/compact_lancedb.py`、`tools/verification/verify_data_safety.py` 等全部新增/修改文件）；
+- `PolySeek_v4_补充交付物.zip`：三份 v4 操作手册 + 全部阶段 0/路线 B/本报告文档 + 调研附件；
+- 本报告 `PolySeek_v4.1_全项目数据操作审查与修复报告.md`（已归档到 `docs/实施与审核/`）。
+
+**风险边界（诚实说明）**：本轮未做数据备份，所有修复都遵循"默认保留、显式删除、
+原子提交、可中断恢复"；`cleanup_old_versions(0)` 仍要求整理期间彻底停写入
+（`--i-have-stopped-all-writers` 护栏不变）。已删除的旧版本文件不可逆，但当前版本数据
+在任意中断点都可读可写，这与路线 B 的安全保证一致。

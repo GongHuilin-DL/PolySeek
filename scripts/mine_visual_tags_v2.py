@@ -1,5 +1,5 @@
 # scripts/mine_visual_tags.py
-"""数据驱动挖掘「可视觉检索标签」词表 —— 替代手写 VISUAL / META_TAGS。
+r"""数据驱动挖掘「可视觉检索标签」词表 —— 替代手写 VISUAL / META_TAGS。
 
 原理：
   对每个标签 t，用当前 SigLIP 文本塔编码 t → 检索 Top-K → 按资产折叠 →

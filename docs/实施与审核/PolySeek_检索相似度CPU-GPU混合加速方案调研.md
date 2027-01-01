@@ -275,3 +275,55 @@ meta: {backend, fallback_reason, timing, device, batchsize}
 - **本轮已交付的可复用资产**：`tools/verification/bench_similarity.py`（三策略原型、确定性归并、GPU 探测与回退、JSON 结果），以及本报告的配置/正确性/分期设计。用户可在自己的 GPU 机器直接跑 `--backend all --n 240000` 拿到第一手数字。
 - **最低成本先手**：即使不上 GPU，也可先做两件不改语义的事——把每通道 `top_k` 从默认上限收敛到实际展示需要（减少 10000 条结果物化与 RRF 字典操作），以及对 24 万行评估 `build_indexes.py` 的 IVF_PQ（巡检链路目前主动删向量索引）；两者都需先跑阶段 0 基准确认收益。
 - **推荐路线**（与第九章一致）：CPU 批量 GEMM → 可选 Torch GPU 常驻后端 → hybrid 与界面配置；Faiss-GPU 与 cuVS 只作实验对照，不进入默认依赖。最大风险仍是 prefilter 语义漂移与 Windows/Conda/CUDA 环境碎片化。
+
+
+---
+
+# 十一、阶段 0 已落地：真实 Lance 基准与源码核对
+
+针对《PolySeek 相似度计算加速：最终技术方案与实施建议》指出的"实际改造前仍需对照源码确认函数签名、索引数据结构和过滤表达式"，本轮已完成复核并交付阶段 0 可执行物：
+
+- `tools/verification/stage0_lance_baseline.py`：真实 Lance 原路径（Ground Truth） vs CPU 批量 GEMM 基准。复用 `compile_query` 生成真实 where、`scan` 同款调用取候选、`LanceVectorIndex.search` 作真值；输出 `Recall@k` / `top1_change_rate` / `top10_set_change_rate` / `rank_shift_p95` / `score_max_abs_diff` / `rrf_set_agreement` 与 `candidate_ms` / `gemm_stage_ms` / `speedup_total`，JSON schema `polyseek-stage0-baseline/1`。支持 `--self-test`（临时 Lance 表全链路自检）与 `--full`（方案 10.4 参数矩阵）。
+- `tools/verification/verify_similarity_stage0.py`：56 项契约与护栏验证，确保现有检索路径签名、谓词、端口、RRF、折叠、人脸语义逐字未动；已纳入 `verify_continue.py` 全量回归（10 套串联）。
+- 《PolySeek_v4.1_阶段0源码核对与逐文件改造清单.md》：14 项方案假设核对、9 处必须写入技术设计文档的修正（其中 R1"结果协议必须重建 VectorHit"为关键架构约束）、四阶段逐文件改造清单、修正后的统一接口与目标机验收步骤。
+
+自检（600×768 临时表）证明口径对齐：归一化 GEMM 的 `dot(q,v)` 与 Lance `1 - _distance` 最大偏差 `2.4e-07`，`Recall@100 = 1.0`、RRF 集合一致率 `1.0`。该数据**仅验证链路，不是性能结论**；24 万行真实数据的瓶颈归因需在目标机运行 `--full` 后完成。
+
+三条源码层面的关键结论简化了实施：① `compile_query` + `scan` 已提供受限谓词与候选获取，`CandidateProvider` 首版无需解析 SQL；② `vector_id` 已是稳定业务键、`tbl.version` 是现成表版本；③ `VectorIndex` 是 Protocol，用适配器注入即可让 `service.py` / `channels/*` / `fusion.py` 全部不动。
+
+### 十一·补 目标机实测诊断（阶段 0 归因）
+
+目标机（Windows / Python 3.10.22 / numpy 1.26.4）首轮 `--full` 结果暴露两个前提问题与一个真实瓶颈：
+
+- `N=459`、`1.34 MiB`、`table_version=392`，并非 24 万级正式库；`tags_*` 候选为 0、`mosaic_false` 候选 100%，标量投影列大多未填充。所有加速比不可外推。
+- 基准脚本漏了对库向量 `V` 的归一化，导致 `dot(q_unit, v_raw)` 与 Lance 的 `xy/(|x||y|)` 口径不一致：`Δscore=3.76e-04`、`Recall@100=0.99875`。沙盒实证复现（旧行为 `3.19e-04` → 归一化后 `4.8e-07`）。空候选集与 `k ≥ 候选数` 也造成指标退化，已一并修正。
+- **真实瓶颈是候选获取**：`candidate_ms=3.9~41.5 ms` 高于 GEMM 内核 `0.06~4.45 ms`。把候选获取计入后，收益从内核口径 `×8~×55` 降为端到端 `×1.4~×4`（位图复用）或 `×0.2~×0.65`（每查询重新取候选）。
+
+由此修订方案 6.3 节未回答的"位图从哪来"：阶段 1 的 `CandidateProvider` 不能每次查 Lance 取候选，需随 `VectorStore` 把 5 个标量列常驻、按 `(table_version, where)` 缓存位图；`candidate_ms` 升为验收门禁。详见《PolySeek_v4.1_阶段0目标机结果诊断与脚本修正.md》与清单第十二章。
+
+### 十一·补二 149176 行真机实测与决策修订
+
+在建库（Windows / numpy 1.26.4 / `N=149176` / `table_version=223726`）跑旧版基准的两份输出，给出三条**口径无关**的可信结论：① `lance=6.8~24 秒/查询` 且与 k 无单调关系，对 0.229 GFLOP 而言不成立，瓶颈是 fragment/deletion 调度而非 cosine；② 同组同 k 下 `B=8` 相对 `B=1` 在 `k≤1000` 稳定 **1.75~2.81×**，为 `query_batch_size=8` 提供首次真机支撑；③ 60 个组合中 59 个 `rrf_set_agreement=1.0`，边界漂移不放大到最终融合。
+
+计入候选获取后，端到端收益为**位图复用 3.8~5.9×** / **每查询重取 0.48~0.73×（负收益）**；旧脚本的 `candidate_ms=10~46 秒` 是 `to_list()` 拉全列（含 458 MB 向量）的自造成本，已改为标量列裁剪三口径。另发现两个 P1 子项：候选为 0 仍跑全表 GEMM（需选择率短路/Gather）、`k=10000` 时 B 收益塌到 1.05×（瓶颈在构造 10000 个 `VectorHit`，需延迟物化）。
+
+据此修订第十一/十二章与清单第十三章：阶段 1 立项成立但必须捆绑 `ScalarColumnCache` + 选择率分流 + 延迟物化，验收改端到端 P95；阶段 2 GPU 与阶段 3 Hybrid **推迟到入库完成、版本变化频率下降后重评**。详见《PolySeek_v4.1_阶段0_15万级实测分析与开发决策.md》。
+
+### 十一·补三 外置盘碎片环境：归因终局与决策修订
+
+新版脚本 + 用户补充的环境（外置 SATA SSD 经易驱线连接、剩余空间 5%）把根因钉死：`fragments=64637`（2.31 行/fragment、7.09 KB/文件）、`version_count=223726`；`lance=22~26 秒` 与 `candidate_ms(scalar)=20~21 秒` 几乎相等且与 k/选择率无关 → 64637 次小文件元数据 IO（约 0.34 ms/次）主导，USB 桥随机 IO 与满盘写入放大进一步加剧。GEMM 内核 20~72 ms 占端到端约 0.1%，故 `×内核 250~1200` 为幻觉、`×端到端 1.049~1.247` 为真实。
+
+**正确性门禁反而全部通过**：归一化修复后 `Δscore=2.4e-07~1.01e-06`、`Recall` 全 1.00000（2 例 0.99999）、`rrf_set_agreement` 全 1.0000——共用相似度定义/结果协议/确定性排序在 15 万行真机成立，阶段 1 技术风险清零。B=8 在 k≤1000 仍稳定 1.3~3.1×，k=10000 塌到 1.0~1.2×。
+
+据此修订执行顺序：**compaction + 改善存储位置（P0）优先于一切编码**；根因治理（写入批次解耦、周期 compaction/prune）列为待审核建议；阶段 1 保留立项但在整理后库上重评端到端 P95 才启动；GPU/Hybrid 继续推迟。脚本新增 `--repeat` 与常驻缓存热查询口径字段。详见《PolySeek_v4.1_阶段0_外置盘碎片环境归因与最优决策.md》与清单第十四章。
+
+### 十一·补四 路线 B 原地整理落地
+
+用户接受原地整理、不备份不拷贝。实测确认四步硬顺序 `cleanup → compact → reclaim → verify`：当前版本引用的 64637 个小 data files 首次 cleanup 不会删（`data_files_removed=0`），只有 compact 合并进新 manifest 后第二次 cleanup 才释放（沙盒 40-fragment 对照：reclaim `data_files_removed=40`），238GB 大头在 reclaim。脚本 `scripts/compact_lancedb.py` 以显式停写入确认、原子状态、三处 checkpoint、Lance 原子 manifest 与 `delete_unverified=False` 保证 Ctrl+C/点 X/关机注销不破坏当前版本；`verify` 用全量 `vector_id` 哈希、抽样向量字节、6 个标量列、真实检索 top-100 序列做等价性比对（沙盒 17/17）。阶段 1 门禁改为整理后 `--full --repeat 2` + `compare_compact.py` 判读通过才启动。详见《PolySeek_v4.1_原地整理路线B_操作流程与性能评估.md》与清单第十五章。
+
+### 十一·补五 数据操作审查与保留策略
+
+全项目数据操作审查修复 13 个问题（详见《PolySeek_v4.1_全项目数据操作审查与修复报告.md》）：
+本地原文件缺失一律默认保留；双表投影一致；删除事务顺序与补偿；看门狗补扫需显式开关且逐条
+stat 复核；原地整理脚本只读打开表、绝不建表/删行。阶段 1 门禁不变（整理后端到端 P95 稳定收益
++ 三条正确性护栏），新增 `verify_data_safety.py` 97/97 纳入回归（47/47，10 套串联）。

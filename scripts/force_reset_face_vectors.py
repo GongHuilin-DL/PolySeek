@@ -6,12 +6,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import shutil
 
+from app.core import graceful_exit as graceful
 from app.core.config import settings
 
 
 def main():
-    # 1. 定位 LanceDB 目录
-    lancedb_dir = settings.data_dir / "lancedb"
+    with graceful.script_guard():
+        _run()
+
+
+def _run():
+    # 1. 定位 LanceDB 目录（严格限定在 MS_DATA_DIR 下）
+    lancedb_dir = settings.lancedb_dir
     print(f"LanceDB 目录: {lancedb_dir}")
     
     if not lancedb_dir.exists():
@@ -39,16 +45,25 @@ def main():
     
     # 4. 确认删除
     print("\n⚠️  即将删除以上所有人脸表数据，此操作不可恢复！")
-    confirm = input("确认删除？(输入 yes 继续): ")
-    
+    print("提醒：本地原文件缺失的资产一律默认保留，本脚本不触碰 assets/标签/建议/media_vectors。")
+    try:
+        confirm = input("确认删除？(输入 yes 继续): ")
+    except (EOFError, KeyboardInterrupt):
+        print("\n已取消")
+        return
+
     if confirm.lower() != "yes":
         print("已取消")
         return
     
-    # 5. 物理删除
+    # 5. 物理删除（只删 lancedb_dir 的直接子目录，且名字含 face）
     for d in face_dirs:
+        if d.parent.resolve() != lancedb_dir.resolve():
+            print(f"  [SKIP] 非本库直接子目录: {d}")
+            continue
         print(f"删除: {d}")
         shutil.rmtree(d)
+        graceful.checkpoint("force_reset_face_vectors:dir")
         print(f"✓ 已删除 {d.name}")
     
     print("\n✓ 所有人脸表数据已物理删除")

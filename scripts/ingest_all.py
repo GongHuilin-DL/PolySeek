@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -25,7 +26,7 @@ from app.core.fs_walk import IMG_EXT, VID_EXT, scan_tree
 from app.core.ingest import MediaIngestor
 from app.infra.lancedb_client import (
     connect, ensure_face_table, ensure_media_table, ensure_scalar_indexes,
-    maybe_optimize as maybe_optimize_tbl,
+    maybe_optimize as maybe_optimize_tbl, maybe_reclaim,
 )
 
 
@@ -62,11 +63,35 @@ def _run(state):
     ap.add_argument("--no-verify-batch", action="store_true",
                     help="关闭批量推理首块等价性校验（默认开启）")
     ap.add_argument("--verify-epsilon", type=float, default=1e-5,
-                    help="批量推理首块校验阈值（已确认 1e-5），超阈值自动降级逐样本")
+                    help="批量推理首块校验阈值（默认 1e-5），超阈值自动降级逐样本；"
+                         "★不要放大：会把与检索 query 不同口径的向量写入库")
+    ap.add_argument("--embed-batch-recheck", type=int, default=0,
+                    help="降级后每 N 次调用做一次实测等价性复检，通过才恢复批量"
+                         "（0=关闭，默认永久降级；复检不是放宽阈值）")
+    # ---- 入库期磁盘回收（默认全关闭，行为逐字不变） ----
+    ap.add_argument("--reclaim-every", type=int, default=0,
+                    help="每 N 批在批边界回收旧版本 data files（0=关闭）；推荐 64")
+    ap.add_argument("--reclaim-interval", type=float, default=0,
+                    help="每 T 秒回收一次旧版本 data files（0=关闭），与 --reclaim-every 取先到者")
+    ap.add_argument("--final-reclaim", action="store_true",
+                    help="末尾额外做一次回收（替代只 optimize 不释放空间的现状）")
     args = ap.parse_args()
 
     src = args.src or settings.samples_dir
     tags = [t.strip() for t in args.tags.split(",") if t.strip()]
+
+    # 登记 --tags 为「节点标签」，供 UI 的「显示节点信息」开关与标签参考使用。
+    # 只写一个几 KB 的 JSON（原子替换），失败不影响入库主流程。
+    if tags:
+        try:
+            from app.modules.admin.tag_stats import merge_node_tags
+            node_tags = merge_node_tags(tags)
+            print(f"节点标签已登记: {', '.join(node_tags)}")
+        except Exception as e:
+            print(f"[WARN] 节点标签登记失败（不影响入库）: {type(e).__name__}: {e}")
+    if args.no_optimize and args.optimize_min_interval:
+        print(f"⚠ --no-optimize 已跳过末尾 optimize，"
+              f"--optimize-min-interval {args.optimize_min_interval} 本次不生效（可省略该参数）")
 
     print("=" * 72)
     print(f"  node_id  = {settings.node_id}")
@@ -136,18 +161,36 @@ def _run(state):
     state["total"] = len(files)
     cnt = {"new": 0, "repair": 0, "skip": 0, "missing": 0, "error": 0}
     n_rows = n_faces = 0
+    reclaim_stat = {"calls": 0, "ok": 0, "failed": 0}
+
+    def on_reclaim(r):
+        reclaim_stat["calls"] += 1
+        if r.get("ok"):
+            reclaim_stat["ok"] += 1
+        else:
+            reclaim_stat["failed"] += 1
+
     print(f"批量模式 batch={args.batch}（视频批固定为 1，不与图片混批）")
+    if args.reclaim_every or args.reclaim_interval:
+        print(f"在线回收: every={args.reclaim_every} 批 / interval={args.reclaim_interval}s"
+              f"（批边界执行，不改任何行值；需先停服与其它入库进程）")
     if args.batch > 1:
         # 分批 + 检查点由 ingest_batch 内部实现（批边界 / 单视频完成处）
         outs = ing.ingest_batch(
             files, tags=tags, force=args.force,
             faces=args.faces or args.faces_video, faces_video=args.faces_video,
             batch_size=args.batch, prefetch=args.prefetch or None,
-            verify=not args.no_verify_batch, epsilon=args.verify_epsilon)
+            verify=not args.no_verify_batch, epsilon=args.verify_epsilon,
+            reclaim_every=args.reclaim_every,
+            reclaim_interval=args.reclaim_interval,
+            on_reclaim=on_reclaim,
+            on_progress=lambda n: state.__setitem__("done", n),
+            embed_recheck_every=args.embed_batch_recheck)
         pairs = list(zip(files, outs))
         state["done"] = len(outs)
     else:
         pairs = []
+        last_reclaim = time.monotonic()
         for i, p in enumerate(files, 1):
             graceful.checkpoint("ingest_all:file")
             out = ing.ingest(p, tags=tags, force=args.force,
@@ -155,6 +198,13 @@ def _run(state):
                              faces_video=args.faces_video)
             pairs.append((p, out))
             state["done"] = i
+            if args.reclaim_interval > 0 and time.monotonic() - last_reclaim >= args.reclaim_interval:
+                for t in (tbl, ftbl):
+                    if t is not None:
+                        r = maybe_reclaim(t, min_interval=0, print_skip=False)
+                        if r:
+                            on_reclaim(r)
+                last_reclaim = time.monotonic()
             if i % 50 == 0:
                 print(f"  ... {i}/{len(files)}")
     for i, (p, out) in enumerate(pairs, 1):
@@ -169,11 +219,13 @@ def _run(state):
         if args.batch > 1 and i % 50 == 0:
             print(f"  ... {i}/{len(files)}")
 
+    # 标量索引是检索 prefilter 的正确性/性能前提，必须与 --no-optimize 解耦：
+    # 旧版把两者放在同一块里，导致 --no-optimize 连索引一起跳过。
+    try:
+        ensure_scalar_indexes(tbl)
+    except Exception as e:
+        print(f"[WARN] 标量索引: {e}")
     if not args.no_optimize:
-        try:
-            ensure_scalar_indexes(tbl)
-        except Exception as e:
-            print(f"[WARN] 标量索引: {e}")
         for t in (tbl, ftbl):
             if t is None:
                 continue
@@ -182,6 +234,22 @@ def _run(state):
                 maybe_optimize_tbl(t, min_interval=args.optimize_min_interval)
             except Exception as e:
                 print(f"[WARN] optimize: {e}")
+
+    if args.final_reclaim:
+        # tbl.optimize() 只合并引用、不释放本次入库刚产生的旧 data files
+        # （默认只清理 7 天前版本）；--final-reclaim 显式回收它们。
+        print("\n[FINAL-RECLAIM] 回收当前版本之外的旧 data files ...")
+        for t in (tbl, ftbl):
+            if t is None:
+                continue
+            r = maybe_reclaim(t, min_interval=0, print_skip=False)
+            if r:
+                on_reclaim(r)
+                print(f"  {r.get('key')}: {'OK' if r.get('ok') else 'SKIP'} "
+                      f"{r.get('detail', '')[:200]}")
+    if reclaim_stat["calls"]:
+        print(f"在线回收: 调用 {reclaim_stat['calls']} 次，成功 {reclaim_stat['ok']}，"
+              f"跳过/失败 {reclaim_stat['failed']}（失败不影响入库结果）")
 
     print(f"\n完成: 新增 {cnt['new']}, 修复 {cnt['repair']}, 跳过 {cnt['skip']}, "
           f"缺失 {cnt['missing']}, 失败 {cnt['error']}")

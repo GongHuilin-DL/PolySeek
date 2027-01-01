@@ -91,6 +91,11 @@ for n in ("Asset", "AssetTag", "AuditLog", "Tag"):
 models = stub("app.infra.models")
 for n in ("Asset", "AssetTag", "AuditLog", "Tag"):
     setattr(models, n, type(n, (), {}))
+# 与 app.infra.models.normalize_audit_source 逐字同行为（stub 不加载真 ORM）
+models.AUDIT_SOURCES = ("web", "api", "cli", "worker")
+models.normalize_audit_source = (
+    lambda v: str(v or "").strip().lower()
+    if str(v or "").strip().lower() in models.AUDIT_SOURCES else "worker")
 fsw = load("app/core/fs_walk.py", "app.core.fs_walk")
 sys.modules["app.core"].fs_walk = fsw
 lc = load("app/infra/lancedb_client.py", "app.infra.lancedb_client")

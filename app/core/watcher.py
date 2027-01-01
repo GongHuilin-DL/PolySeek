@@ -30,7 +30,9 @@ from app.core import graceful_exit as graceful
 from app.core.fs_walk import MEDIA_EXT, build_watch_roots, canon, scan_tree, wait_stable
 from app.core.ingest import MediaIngestor
 from app.infra.db import SessionLocal
-from app.infra.lancedb_client import ensure_scalar_indexes, maybe_optimize as maybe_optimize_tbl
+from app.infra.lancedb_client import (
+    ensure_scalar_indexes, maybe_optimize as maybe_optimize_tbl, maybe_reclaim,
+)
 from app.infra.models import AnnotationSuggestion, Asset
 
 logger = logging.getLogger("watcher")
@@ -98,8 +100,9 @@ class AnnotationWorker:
 
     def __init__(self, media_tbl, providers: list[str], *,
                  auto_approve: bool = False, max_tags: int = 6,
-                 max_side: int = 768):
+                 max_side: int = 768, face_tbl=None):
         self.tbl = media_tbl
+        self.face_tbl = face_tbl
         self.providers = providers
         self.auto_approve = auto_approve
         self.max_tags = max_tags
@@ -189,7 +192,7 @@ class AnnotationWorker:
                 AnnotationService, build_index_propagator)
             ann = AnnotationService(
                 SessionLocal,
-                propagator=build_index_propagator(SessionLocal, self.tbl))
+                propagator=build_index_propagator(SessionLocal, self.tbl, self.face_tbl))
             for sid in new_ids:
                 try:
                     ann.approve(sid, "watcher")
@@ -206,9 +209,12 @@ class WatchService:
                  faces_video=False, follow_links=True, max_depth=40,
                  rescan_interval=300.0, optimize_interval=1800.0,
                  delete_policy="index_file",
-                 rescan_delete=True, rescan_delete_limit=200,
+                 # 整理/补扫对「本地原文件缺失（删除/移动/重命名/掉线）」默认保留，
+                 # 只补入库；需自动清理必须显式开启 --rescan-delete。
+                 rescan_delete=False, rescan_delete_limit=200,
                  annotator: AnnotationWorker | None = None,
-                 batch_size: int = 1, optimize_min_interval: float = 0):
+                 batch_size: int = 1, optimize_min_interval: float = 0,
+                 reclaim_min_interval: float = 0):
         self.root = Path(root).resolve()
         self.tbl = media_tbl
         self.ftbl = face_tbl
@@ -229,6 +235,8 @@ class WatchService:
         # rescan() 补扫积压的批处理上限（默认 1 = 实时事件逐条，语义不变）
         self.batch_size = max(1, int(batch_size))
         self.optimize_min_interval = float(optimize_min_interval)
+        # 0 = 关闭在线回收（默认行为不变）；>0 时按跨进程时间窗在周期检查点回收旧 data files
+        self.reclaim_min_interval = float(reclaim_min_interval)
         self._deferred: list[tuple[str, str, str | None]] = []
 
         self.ing = MediaIngestor(embedder, media_tbl, fps=fps,
@@ -310,23 +318,40 @@ class WatchService:
             self.q.put(("upsert", str(by_key[k]), None))
 
         gone = known - found
+        # ★ 双重护栏：即使显式开启 --rescan-delete，也只对「扫描差集 + 逐条 stat
+        #   确认文件确实不在」的资产提交删除。移动/重命名过程中、junction 掉线、
+        #   扫描 max_depth/扩展名限制都会让「扫不到但文件仍在」，一律保留。
+        stat_confirmed = set()
+        for k in gone:
+            try:
+                if not Path(known_map[k]).is_file():
+                    stat_confirmed.add(k)
+            except OSError:
+                pass                      # stat 本身失败也按「保留」处理
+        protected = gone - stat_confirmed
+        if protected:
+            logger.info(f"🔁 补扫 {len(protected)} 个「扫不到但原文件仍在」的资产已保留"
+                        f"（移动/重命名/链接范围差异）")
         if not self.rescan_delete:
             if gone:
-                logger.info(f"🔁 补扫发现 {len(gone)} 个疑似已删资产（--no-rescan-delete，不自动清理）")
+                logger.info(f"🔁 补扫发现 {len(gone)} 个疑似已删资产，默认保留"
+                            f"（需自动清理请显式 --rescan-delete）")
         elif not found and known:
             logger.error(f"⛔ 补扫扫到 0 个文件但库内有 {len(known)} 个资产 —— "
                          f"疑似磁盘/junction 掉线，已跳过全部删除以保护数据")
-        elif len(gone) > self.rescan_delete_limit:
-            logger.error(f"⛔ 补扫待删 {len(gone)} 个，超过上限 "
+        elif len(stat_confirmed) > self.rescan_delete_limit:
+            logger.error(f"⛔ 补扫待删 {len(stat_confirmed)} 个，超过上限 "
                          f"{self.rescan_delete_limit}，已跳过。"
-                         f"请人工确认后用 scripts/reconcile.py + cleanup_orphan_assets.py 处理")
+                         f"请人工确认后用 scripts/reconcile.py + cleanup_orphan_assets.py --apply 处理")
         else:
-            for k in sorted(gone):
+            for k in sorted(stat_confirmed):
                 self.q.put(("delete", known_map[k], None))
 
         if missing or gone:
             logger.info(f"🔁 补扫: 待入库 {len(missing)}，疑似已删 {len(gone)}"
-                        f"（作用域内资产 {len(known)}）")
+                        f"（其中 stat 复核确认 {len(stat_confirmed)}，默认保留 "
+                        f"{len(gone) - len(stat_confirmed) if self.rescan_delete else len(gone)}，"
+                        f"作用域内资产 {len(known)}）")
         self.refresh_roots()
         self._last_rescan = time.monotonic()
 
@@ -346,6 +371,33 @@ class WatchService:
         except Exception as e:
             logger.warning(f"optimize 失败: {e}")
         self._last_optimize = time.monotonic()
+
+        # 在线回收（可选）：tbl.optimize() 默认只清 7 天前旧版本，本次入库产生的
+        # 旧 data files 不会释放。按跨进程时间窗显式回收，压住长跑 watcher 的磁盘峰值。
+        # 只在周期检查点、无在途事件处理时执行；失败只告警，绝不影响监听。
+        # AnnotationWorker 是独立线程，可能正用 self.tbl 做投影同步而持有旧版本
+        # 句柄；cleanup_older_than=0 会让这类 reader 失败。队列非空时本轮跳过回收，
+        # 下个周期检查点再试（回收失败也只是不生效，绝不损坏数据）。
+        if self.reclaim_min_interval > 0:
+            if self.annotator is not None and not self.annotator.q.empty():
+                logger.info("🧹 在线回收本轮跳过（标注队列非空，避免旧版本句柄冲突）")
+            else:
+                self._reclaim_once()
+
+    def _reclaim_once(self):
+        """周期检查点的在线回收；每条路径都吞异常，绝不影响监听与入库。"""
+        for t in (self.tbl, self.ftbl):
+            if t is None:
+                continue
+            try:
+                r = maybe_reclaim(t, min_interval=self.reclaim_min_interval,
+                                  print_skip=False)
+                if r and not r.get("ok"):
+                    logger.warning(f"在线回收未生效 {r.get('key')}: {r.get('detail')}")
+                elif r:
+                    logger.info(f"🧹 在线回收完成 {r.get('key')}: {r.get('detail', '')[:160]}")
+            except Exception as e:
+                logger.warning(f"在线回收异常（已忽略）: {type(e).__name__}: {e}")
 
     # ---------- rescan 补扫聚合（仅 upsert；delete/move/dirchange 永远单条） ----------
     def _drain_upserts(self, first):

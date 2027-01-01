@@ -292,6 +292,33 @@ PROMPT = (
     "标签用可检索的场景/构图/视觉属性词，不要用人名。"
 )
 
+# 可选受控词表：由 scripts/annotate_vlm.py --tag-vocab 注入。
+# 默认不传 → PROMPT 与历史版本逐字一致；传了才在末尾追加一段「优先复用」提示，
+# 让新数据集的标签向库内既有词表收敛，减少同义词泛滥。
+TAG_VOCAB_MAX = 120
+TAG_VOCAB_MAX_CHARS = 1200
+
+
+def with_tag_vocab(prompt: str, vocab: list[str] | None) -> str:
+    if not vocab:
+        return prompt
+    words, used = [], 0
+    for w in vocab:
+        s = str(w).strip()
+        if not s or "\n" in s or "\r" in s or len(s) > 64:
+            continue
+        if used + len(s) + 1 > TAG_VOCAB_MAX_CHARS:
+            break
+        words.append(s)
+        used += len(s) + 1
+        if len(words) >= TAG_VOCAB_MAX:
+            break
+    if not words:
+        return prompt
+    return (prompt + "\n库内已有标签词表，请优先从中选用语义相符的词（原样使用，"
+            "不要造同义词）；确有新概念再补充新标签：\n"
+            + "、".join(words) + "。")
+
 
 class HttpVlmBackend:
     """单个后端。线程安全：last_* 用 thread-local，限流用锁。"""
@@ -300,7 +327,7 @@ class HttpVlmBackend:
                  api_key: str | None = None, base_url: str | None = None, *,
                  max_side=1024, jpeg_quality=85, max_tokens=512, temperature=0.01,
                  timeout=120.0, max_retries=3, rpm=0.0, http: httpx.Client | None = None,
-                 proxy: str | None = None):
+                 proxy: str | None = None, tag_vocabulary: list[str] | None = None):
         self.spec = spec
         self.name = spec.name
         self.model = model or spec.default_model
@@ -319,6 +346,8 @@ class HttpVlmBackend:
         self._http = http or httpx.Client(timeout=timeout, **ps.client_kwargs(proxy))
         self.proxy = ps.normalize_proxy(proxy)
         self._image_style = spec.image_style
+        self.tag_vocabulary = [str(x) for x in (tag_vocabulary or [])]
+        self.prompt = with_tag_vocab(PROMPT, self.tag_vocabulary)
         self._gate = threading.Lock()
         self._next_slot = 0.0
         self._token = None
@@ -371,7 +400,7 @@ class HttpVlmBackend:
     def _request(self, b64: str) -> dict:
         style = self._image_style
         url = b64 if style == "raw" else f"data:image/jpeg;base64,{b64}"
-        content = [{"type": "text", "text": PROMPT}]
+        content = [{"type": "text", "text": self.prompt}]
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
@@ -379,13 +408,13 @@ class HttpVlmBackend:
         if self.spec.kind == "ollama":
             endpoint = f"{self.base_url}/api/chat"
             payload = {"model": self.model, "stream": False,
-                       "messages": [{"role": "user", "content": PROMPT, "images": [b64]}],
+                       "messages": [{"role": "user", "content": self.prompt, "images": [b64]}],
                        "options": {"temperature": self.temperature, "num_predict": self.max_tokens}}
         elif self.spec.kind == "baidu_legacy":
             endpoint = (f"{self.base_url}/rpc/2.0/ai_custom/v1/wenxinworkshop/chat/"
                         f"{self.model}?access_token={self._baidu_token()}")
             payload = {"messages": [{"role": "user", "content": [
-                {"type": "image_url", "image_url": {"url": url}}, {"type": "text", "text": PROMPT}]}],
+                {"type": "image_url", "image_url": {"url": url}}, {"type": "text", "text": self.prompt}]}],
                 "temperature": self.temperature, "max_output_tokens": self.max_tokens}
         else:
             endpoint = f"{self.base_url}/chat/completions"
@@ -393,7 +422,7 @@ class HttpVlmBackend:
                        "temperature": self.temperature, "max_tokens": self.max_tokens,
                        "messages": [{"role": "user", "content": [
                            {"type": "image_url", "image_url": {"url": url}},
-                           {"type": "text", "text": PROMPT}]}]}
+                           {"type": "text", "text": self.prompt}]}]}
 
         delay, last = 1.0, ""
         for _ in range(self.max_retries):
@@ -468,6 +497,7 @@ class HttpVlmBackend:
                   f"判断是否含马赛克。以 JSON 数组返回，数组必须恰好 {n} 个元素，"
                   '每个元素形如 {"description": "...", "tags": [...], "has_mosaic": false}。'
                   "只输出 JSON 数组本身，不要代码块或额外说明。")
+        prompt = with_tag_vocab(prompt, self.tag_vocabulary)
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"

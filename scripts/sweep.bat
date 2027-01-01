@@ -70,14 +70,21 @@ call :step "2/8 投影对齐"
 python scripts\resync_projection.py --apply --no-optimize >> "%LOG%" 2>&1
 if errorlevel 130 set "STOPCODE=%ERRORLEVEL%" & goto :interrupt
 
+REM ---- 在线回收（可选，默认 0=关闭；大批量入库时设 64 压低磁盘峰值） ----
+if not defined MS_RECLAIM_EVERY set "MS_RECLAIM_EVERY=0"
+set "RECLAIM_ARGS="
+if not "%MS_RECLAIM_EVERY%"=="0" set "RECLAIM_ARGS=--reclaim-every %MS_RECLAIM_EVERY% --final-reclaim"
+
 REM ---- 3. 补扫入库（含目录符号链接；兜住丢事件） ----
 call :step "3/8 补扫入库"
-python scripts\ingest_all.py "%SAMPLES%" --tags %NODE_ID% --faces --faces-video --batch 16 --no-optimize --optimize-min-interval 1800 >> "%LOG%" 2>&1
+REM --no-optimize 会整块跳过 maybe_optimize_tbl，旧的 --optimize-min-interval 1800 在此步无效，已移除
+python scripts\ingest_all.py "%SAMPLES%" --tags %NODE_ID% --faces --faces-video --batch 16 --no-optimize %RECLAIM_ARGS% >> "%LOG%" 2>&1
 if errorlevel 130 set "STOPCODE=%ERRORLEVEL%" & goto :interrupt
 
 REM ---- 4. 人脸增量 + 聚类 ----
 call :step "4/8 人脸入库与聚类"
-python scripts\ingest_faces.py "%SAMPLES%" --video --batch 16 --optimize-min-interval 1800 >> "%LOG%" 2>&1
+REM 此步未给 --no-optimize，--optimize-min-interval 1800 是有效的跨进程 optimize 时间窗，保留
+python scripts\ingest_faces.py "%SAMPLES%" --video --batch 16 --optimize-min-interval 1800 %RECLAIM_ARGS% >> "%LOG%" 2>&1
 if errorlevel 130 set "STOPCODE=%ERRORLEVEL%" & goto :interrupt
 python scripts\cluster_faces.py --eps 0.6 --min-samples 2 --metric cosine --batch 500 >> "%LOG%" 2>&1
 if errorlevel 130 set "STOPCODE=%ERRORLEVEL%" & goto :interrupt
@@ -97,7 +104,7 @@ if errorlevel 130 set "STOPCODE=%ERRORLEVEL%" & goto :interrupt
 
 REM ---- 6. 批准 AI 建议（触发 is_searchable 置位） ----
 call :step "6/8 批准建议"
-python scripts\approve_all_ai.py --no-optimize --optimize-min-interval 1800 >> "%LOG%" 2>&1
+python scripts\approve_all_ai.py --no-optimize >> "%LOG%" 2>&1
 if errorlevel 130 set "STOPCODE=%ERRORLEVEL%" & goto :interrupt
 
 REM ---- 7. 投影再对齐 + 索引/碎片 + 对账 ----

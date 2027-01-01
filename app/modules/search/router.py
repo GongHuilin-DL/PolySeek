@@ -1,6 +1,6 @@
 # app/modules/search/router.py
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from sse_starlette.sse import EventSourceResponse
 
 from app.core.config import settings
@@ -10,10 +10,12 @@ from app.modules.search.broker import Broker
 from app.modules.search.compiler import ChannelNotReadyError, InvalidImageError
 from app.modules.search.dsl import SearchRequest
 from app.modules.search.events import to_sse
+from app.modules.search.tag_expr import TagExprError
 
 router = APIRouter(prefix="/api", tags=["search"])
 
-CLIENT_ERRORS = (ChannelNotReadyError, InvalidImageError, NoFaceDetectedError)
+CLIENT_ERRORS = (ChannelNotReadyError, InvalidImageError, NoFaceDetectedError,
+                TagExprError, ValidationError)
 
 
 def get_broker(request: Request) -> Broker:
@@ -31,6 +33,12 @@ def get_broker(request: Request) -> Broker:
 def _client_error_response(e: Exception) -> dict:
     if isinstance(e, ChannelNotReadyError):
         return {"code": "channel_not_ready", "channel": e.channel, "available_in_step": e.step}
+    if isinstance(e, TagExprError):
+        return {"code": "invalid_tag_expr", "detail": str(e)}
+    if isinstance(e, ValidationError):
+        # 智能模式把 filters(dict) 交给 CognitiveService 再构 Filters，
+        # 非法 tag_expr 会在这里抛 ValidationError；必须归 400 而非 500。
+        return {"code": "invalid_filters", "detail": str(e)[:500]}
     code = "invalid_image" if isinstance(e, InvalidImageError) else "invalid_face"
     return {"code": code, "detail": str(e)}
 

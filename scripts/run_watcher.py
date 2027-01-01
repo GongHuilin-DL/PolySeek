@@ -51,8 +51,10 @@ def _run():
     ap.add_argument("--max-depth", type=int, default=40)
     ap.add_argument("--rescan-interval", type=float, default=300.0,
                     help="周期补扫秒数，0=关闭")
+    ap.add_argument("--rescan-delete", action="store_true",
+                    help="显式允许补扫清理「stat 复核确认原文件缺失」的资产；默认一律保留")
     ap.add_argument("--no-rescan-delete", action="store_true",
-                    help="补扫只补入库，不自动删除（最保守）")
+                    help="（兼容旧参数）补扫只补入库，不自动删除；当前已是默认行为")
     ap.add_argument("--rescan-delete-limit", type=int, default=200,
                     help="单次补扫允许自动删除的上限，超出则跳过并告警")
     ap.add_argument("--optimize-interval", type=float, default=1800.0)
@@ -66,6 +68,8 @@ def _run():
                     help="rescan 补扫聚合的批量上限；1=实时事件逐条（默认）")
     ap.add_argument("--optimize-min-interval", type=float, default=0,
                     help="Q5-B 跨进程 optimize 时间窗秒数，0=现状")
+    ap.add_argument("--reclaim-min-interval", type=float, default=0,
+                    help="在线回收旧 data files 的时间窗秒数，0=关闭（默认）；推荐 1800")
     # ap.add_argument("--max-side", type=int, default=768)
     ap.add_argument("--max-side", type=int, default=1024)
     args = ap.parse_args()
@@ -91,9 +95,11 @@ def _run():
           f"stable_for={args.stable_for}s")
     print(f"  faces={not args.no_faces}  faces_video={args.faces_video}  fps={args.fps}")
     print(f"  annotate={args.annotate}  auto_approve={args.auto_approve}")
-    print(f"  rescan={args.rescan_interval}s  optimize={args.optimize_interval}s")
-    print(f"  rescan_delete={not args.no_rescan_delete} "
+    print(f"  rescan={args.rescan_interval}s  optimize={args.optimize_interval}s"
+          f"  reclaim={args.reclaim_min_interval}s")
+    print(f"  rescan_delete={args.rescan_delete and not args.no_rescan_delete} "
           f"limit={args.rescan_delete_limit}  policy={args.delete_policy}")
+    print("  本地原文件缺失的数据默认保留（补扫只补入库）；需清理请显式 --rescan-delete")
     print("=" * 72)
 
     roots, res = build_watch_roots(root, follow_links=follow, max_depth=args.max_depth)
@@ -125,7 +131,7 @@ def _run():
         providers = [x.strip() for x in args.providers.split(",") if x.strip()]
         annotator = AnnotationWorker(media_tbl, providers,
                                      auto_approve=args.auto_approve,
-                                     max_side=args.max_side)
+                                     max_side=args.max_side, face_tbl=ftbl)
 
     svc = WatchService(root, embedder=embedder, media_tbl=media_tbl,
                        face_tbl=ftbl, face_embedder=fe,
@@ -137,11 +143,12 @@ def _run():
                        rescan_interval=args.rescan_interval,
                        optimize_interval=args.optimize_interval,
                        delete_policy=args.delete_policy,
-                       rescan_delete=not args.no_rescan_delete,
+                       rescan_delete=(args.rescan_delete and not args.no_rescan_delete),
                        rescan_delete_limit=args.rescan_delete_limit,
                        annotator=annotator,
                        batch_size=args.batch,
-                       optimize_min_interval=args.optimize_min_interval)
+                       optimize_min_interval=args.optimize_min_interval,
+                       reclaim_min_interval=args.reclaim_min_interval)
     svc.run()
 
 

@@ -8,6 +8,21 @@ class Base(DeclarativeBase): pass
 def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
+# 审计日志来源白名单：与 AuditLog.__table_args__ 的 CHECK 约束同源，避免两处漂移。
+# SQLite 的 CHECK 是硬约束，写入不在集合里的值会 IntegrityError；历史上
+# MediaIngestor(source="watcher") 的审计全被 _audit() 的 try/except 静默吞掉。
+AUDIT_SOURCES = ("web", "api", "cli", "worker")
+
+
+def normalize_audit_source(v) -> str:
+    """把任意来源字符串收敛到 CHECK 允许的集合内（缺省 / 未知 → worker）。
+
+    不改 schema、不改既有合法值；只是杜绝「审计写入违反 CHECK → 被吞掉 →
+    看门狗全部审计日志丢失」这类静默失败。
+    """
+    s = str(v or "").strip().lower()
+    return s if s in AUDIT_SOURCES else "worker"
+
 class Asset(Base):
     __tablename__ = "assets"
     asset_id: Mapped[str] = mapped_column(String, primary_key=True)          # uuid
@@ -68,7 +83,8 @@ class AuditLog(Base):
     source: Mapped[str] = mapped_column(String, nullable=False)
     task_id: Mapped[str | None] = mapped_column(String)
     created_at: Mapped[str] = mapped_column(String, default=_now)
-    __table_args__ = (CheckConstraint("source IN ('web','api','cli','worker')"),)
+    __table_args__ = (CheckConstraint(
+        "source IN (" + ",".join("'" + x + "'" for x in AUDIT_SOURCES) + ")"),)
 
 class Task(Base):
     __tablename__ = "tasks"

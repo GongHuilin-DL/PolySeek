@@ -9,17 +9,27 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import argparse
 from sqlalchemy import select
 
+from app.core import graceful_exit as graceful
 from app.infra.db import SessionLocal
-from app.infra.lancedb_client import connect, ensure_media_table, sync_projection
+from app.infra.lancedb_client import (
+    connect, ensure_face_table, ensure_media_table, sync_projection_all,
+)
 from app.infra.models import Asset, AssetTag, Tag
 
 
 def main():
+    with graceful.script_guard():
+        _run()
+
+
+def _run():
     ap = argparse.ArgumentParser()
     ap.add_argument("--apply", action="store_true", help="实际执行（默认只预览）")
     args = ap.parse_args()
 
-    tbl = ensure_media_table(connect())
+    db = connect()
+    tbl = ensure_media_table(db)
+    ftbl = ensure_face_table(db)
     fixed = 0
 
     with SessionLocal() as s:
@@ -46,8 +56,9 @@ def main():
                 s.flush()
                 s.refresh(a)          # 读回触发器结果
                 s.commit()
-                sync_projection(tbl, a.asset_id, tags=tags, duration=a.duration,
-                                has_mosaic=a.has_mosaic, is_searchable=a.is_searchable)
+                sync_projection_all(tbl, ftbl, a.asset_id, tags=tags, duration=a.duration,
+                                    has_mosaic=bool(a.has_mosaic),
+                                    is_searchable=bool(a.is_searchable))
                 if a.is_searchable:
                     fixed += 1
                 else:

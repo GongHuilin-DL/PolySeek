@@ -109,7 +109,7 @@ $env:PYTHONIOENCODING = 'utf-8'
 | 巡检 | `scripts/sweep.bat` 8 步闭环（v4 详解），`scripts/sweep.sh`（Linux 对应版） |
 | 跨平台 | WSL/Linux 下两个 Windows DLL 诊断测试自动 `skip`；验证脚本不再硬编码沙盒绝对路径 |
 | 桌面壳 | `desktop_shell.py`（uvicorn + pywebview） |
-| 验证体系 | `pytest -q` 87 passed / 2 skipped；`tools/verification/` 9 个脚本，`verify_continue.py` 串联全量回归 |
+| 验证体系 | `pytest -q` 87 passed / 2 skipped；`tools/verification/` 16 个脚本，`verify_continue.py` 串联 10 套全量回归 |
 
 ---
 
@@ -289,7 +289,7 @@ python scripts/run_watcher.py "$env:MS_DATA_DIR\samples" --tags 测试数据
 > **R1（v4 关键修正）**：`run_watcher.py` **没有 `--faces` 参数**——它默认就做图片人脸，用 `--faces-video` 追加视频帧人脸，用 `--no-faces` 关闭人脸。v3 手册写的 `--faces --faces-video` 在该脚本上会报 `unrecognized arguments: --faces`。
 > 参数名分工：`ingest_all.py` 用 `--faces --faces-video` 成对；`ingest_faces.py` 用 `--video`；`run_watcher.py` 用 `--faces-video`（默认已有图片人脸）+ `--no-faces`。三者不可互换。
 
-其它常用参数：`--debounce`、`--stable-for`、`--rescan-interval`（默认 300s 周期补扫）、`--no-rescan-delete`、`--delete-policy index_file|index_only|soft`、`--batch`（仅 rescan 补扫聚合，默认 1）、`--optimize-min-interval`、`--no-follow-links`、`--max-depth`。
+其它常用参数：`--debounce`、`--stable-for`、`--rescan-interval`（默认 300s 周期补扫）、`--rescan-delete`（显式允许清理，默认一律保留原文件缺失数据）、`--no-rescan-delete`（兼容参数）、`--delete-policy index_file|index_only|soft`、`--batch`（仅 rescan 补扫聚合，默认 1）、`--optimize-min-interval`、`--no-follow-links`、`--max-depth`。
 
 说明：
 
@@ -361,7 +361,7 @@ python scripts/doctor.py
 python scripts/reconcile.py
 ```
 
-`pytest -q` 在 Windows 上应为 **87 passed**（含 `test_dll_load.py` / `test_ort_cuda.py` 两个 Windows DLL 诊断跑通）；在 WSL/Linux 上这两个文件由 `pytest.skip(allow_module_level=True)` 跳过，显示 **87 passed, 2 skipped**，不会再出现 `AttributeError: module 'os' has no attribute 'add_dll_directory'` 中断收集。`verify_continue.py` 串联 7 套既有回归脚本（含新增 `verify_proxy.py` 64 项）并显式用 UTF-8 启动子进程；`tools/verification/bench_similarity.py` 是相似度 CPU/GPU/混合三策略的只读基准原型，不接生产检索（详见《PolySeek_检索相似度CPU-GPU混合加速方案调研.md》）。
+`pytest -q` 在 Windows 上应为 **87 passed**（含 `test_dll_load.py` / `test_ort_cuda.py` 两个 Windows DLL 诊断跑通）；在 WSL/Linux 上这两个文件由 `pytest.skip(allow_module_level=True)` 跳过，显示 **87 passed, 2 skipped**，不会再出现 `AttributeError: module 'os' has no attribute 'add_dll_directory'` 中断收集。`verify_continue.py` 串联 10 套既有回归脚本（含 `verify_proxy.py` 64 项与 `verify_similarity_stage0.py` 84 项）并显式用 UTF-8 启动子进程；`tools/verification/bench_similarity.py` 是相似度 CPU/GPU/混合三策略的只读基准原型，不接生产检索（详见《PolySeek_检索相似度CPU-GPU混合加速方案调研.md》）。
 
 ---
 
@@ -612,3 +612,5 @@ Broker 终端必须打印：
 ---
 
 以上文档已统一路径变量、命令格式、端口规划、节点流程、人脸参数、GPU 后端、LLM 配置与计划任务写法，可直接作为 v4 发版操作手册使用。
+
+> **v4.1 相似度引擎（不在本次发版范围）**：阶段 0 已交付 `tools/verification/stage0_lance_baseline.py`（真实 Lance Ground Truth vs CPU GEMM 基准，支持 `--self-test` / `--full` / `--out`）、`tools/verification/verify_similarity_stage0.py`（84 项契约与回归护栏）及《PolySeek_v4.1_阶段0源码核对与逐文件改造清单.md》（源码核对结论、9 处修正、逐文件改造清单）。首轮目标机实测发现所测库仅 459 行（非 24 万级正式库），并暴露 3 处基准口径问题，已修正；15 万级真机实测已通过全部正确性门禁，但库在外置盘且存在 **64637 个 fragment**，当前瓶颈为小文件元数据 IO、端到端收益仅 1.05~1.25×；**须先 compaction + 旧版本清理（建议移库到内置盘/剩余空间充足盘）并重跑 `--full --repeat 2` 重评**，方可进入阶段 1。详见《PolySeek_v4.1_阶段0_15万级实测分析与开发决策.md》与《PolySeek_v4.1_阶段0_外置盘碎片环境归因与最优决策.md》（阶段 2 GPU 已推迟）。v4 核心检索路径逐字未动。

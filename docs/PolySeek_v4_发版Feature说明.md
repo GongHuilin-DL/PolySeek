@@ -15,7 +15,7 @@
 | 项 | 内容 |
 |---|---|
 | 版本定位 | 功能完整、性能深度优化、跨平台可发版 |
-| 兼容性 | **数据库 schema、向量表结构、触发器、既有 API 与 CLI 默认参数一字未改**；不新增数据表/列（唯一新增运行态文件为 `MS_DATA_DIR/.optimize_state.json`） |
+| 兼容性 | **数据库 schema、向量表结构、触发器、既有 API 一字未改**；不新增数据表/列（运行态文件为 `MS_DATA_DIR/.optimize_state.json`、`compact_state.json` 与 `compact_reports/`）。为落实「本地原文件缺失默认保留」，4 个破坏性运维 CLI 的默认行为改为「预览/保留」（`run_watcher --rescan-delete`、`cleanup_orphan_assets --apply`、`probe_media --purge-missing`、`fix_face_vectors --apply`），详见本轮修复报告 |
 | 升级方式 | 覆盖代码文件即可，无需迁移数据、无需重建索引；旧数据、旧搜索行为、旧配置继续可用 |
 | 平台 | Windows CMD / Windows PowerShell 5.1&7 / Linux bash & WSL（三份 v4 操作手册随版交付） |
 | 主要风险面 | 新增批量参数默认开启（`--batch 16`、`--batch-size 16`），但都带 `--batch 1` / `--batch-size 1 --no-batch-request` 精确回退开关与等价性护栏 |
@@ -28,7 +28,7 @@
 | 前端 tab | 5 个 | **6 个**（新增「⚙️ LLM 配置」） |
 | LLM 管理 API | 0 | **12 个** `/api/admin/llm/*` |
 | 检索召回上限 | 5000（每通道 2000） | **10000**（每通道 10000），前端 21 档 |
-| 验证脚本 | 少量冒烟 | **10 个**（`tools/verification/`），`pytest` 87 passed / 2 skipped（Windows 87 passed） |
+| 验证脚本 | 少量冒烟 | **11 个**可重复验证脚本 + 2 个只读基准原型（`tools/verification/` 共 13 个），`pytest` 87 passed / 2 skipped（Windows 87 passed） |
 | 巡检 | `sweep.bat` 有调用、无文档详解 | 8 步闭环详解 + **新增 `scripts/sweep.sh`（Linux）** |
 | ONNX Runtime 后端 | 恒 CPU | **自动 GPU 优先 / CPU 兜底**（含真实 session 冒烟判定） |
 
@@ -246,11 +246,11 @@ v4 在 `app/core/ingest.py` 新增 `ingest_batch` / `_ingest_chunk` / `_ingest_c
 
 ## 5. 验证体系与发版门禁
 
-### 5.1 可重复运行的验证脚本（10 个）
+### 5.1 可重复运行的验证脚本（13 个）
 
 | 脚本 | 覆盖 | 结果 |
 |---|---|---|
-| `verify_continue.py` | 显式 LLM 选择语义、pull 错误可读、配置保留、真实 FastAPI 端点、真实 SQLite `do_apply` 大库分块去重、前端契约、串联 7 套回归 | **40 / 40**（真依赖路径） |
+| `verify_continue.py` | 显式 LLM 选择语义、pull 错误可读、配置保留、真实 FastAPI 端点、真实 SQLite `do_apply` 大库分块去重、前端契约、串联 10 套回归 | **47 / 47**（真依赖路径） |
 | `verify_llm_frontend.py` | 自定义 provider / 脱敏 / 批量推理解析与降级 / 配置原子写 / 本地探测 / 视频抽帧 / 中断退出码 / 前端契约 | **88 / 88** |
 | `verify_audit_round.py` | 停机死等、多帧批量丢帧、大 IN 分块、SQL 转义、worker 一致性、线程安全入队、批量入库保长、前端转义 | **37 / 37** |
 | `verify_round.py` | 停机语义、分区策略、epsilon 降级、人脸保序、Q5 时间窗/fail-safe、Q2 漂移跳过、AST 契约、4 处 Bug 修复 | **50 / 50** |
@@ -258,23 +258,32 @@ v4 在 `app/core/ingest.py` 新增 `ingest_batch` / `_ingest_chunk` / `_ingest_c
 | `verify_providers.py` | 45 个规格字段、41 家视觉后端端点/鉴权/图片编码、纯文本误用保护、`/models` 探测、前端分组 | **31 / 31** |
 | `verify_ort_gpu.py` | GPU 真可用 / CPU 版 / 假可用静默回退 / 冒烟异常 / 显式 ctx_id / 无 onnx 包 / DLL 注册 / 真实 `_load()` 参数 | **38 / 38** |
 | `verify_proxy.py` | 归一化/脱敏/NO_PROXY、优先级与环境变量、自定义规格专属代理、配置读写与掩码保持、build_pool 按代理分组、/models 透传、CLI/API/前端契约、存量行为等价 | **64 / 64** |
-| `bench_similarity.py` | 相似度「仅 CPU / 仅 GPU / 混合」三策略只读基准原型（不接生产检索），含确定性归并、GPU 探测与回退、JSON 结果 | 原型 |
-
+| `verify_similarity_stage0.py` | v4.1 阶段 0 交付物契约、现有检索路径未改动护栏、真实 Lance 基准 `--self-test` 全链路与正确性指标 | **84 / 84** |
+| `verify_compact_plan.py` | 原地整理四步顺序、显式停写入、原子状态、checkpoint、能力回退、行数护栏、本地原文件保留声明 | **42 / 42** |
+| `verify_data_safety.py` | 13 项数据操作修复的静态契约 + 真 SQLite/真 LanceDB 功能验证（原文件缺失默认保留、双表投影、删除事务顺序） | **97 / 97** |
 | `audit_verify.py` | 入库性能等价性 + 前后基准（标签 2.4×、顺序解码 3.0×、幂等快速路径） | 3 项 True |
 | `audit_repro.py` | 逻辑 bug 最小复现（内存 SQLite + 伪 LanceDB） | 只读复现通过 |
+
+另有 **3 个只读基准 / 对比工具**（不产生"通过/失败"计数，不接生产检索）：
+
+| 脚本 | 用途 |
+|---|---|
+| `bench_similarity.py` | 相似度「仅 CPU / 仅 GPU / 混合」三策略原型，含确定性归并、GPU 探测与回退、JSON 结果 |
+| `stage0_lance_baseline.py` | v4.1 阶段 0：真实 Lance 原路径 Ground Truth vs CPU GEMM；`--self-test` / `--full` / `--out` |
+| `compare_compact.py` | 原地整理前后 stage0 基准对比报告（碎片、端到端口径、正确性护栏、磁盘空间） |
 
 ### 5.2 门禁结果
 
 ```
 pytest -q                          → 87 passed, 2 skipped (Linux/WSL)；Windows 87 passed
-verify_continue.py                  → 40 / 40，7 套串联回归全 OK
-全项目 167 个 .py 编译              → 0 失败
+verify_continue.py                  → 47 / 47，10 套串联回归全 OK
+全项目 176 个 .py 编译              → 0 失败
 node --check（内联 JS + llm-config.js）→ 通过
 bash -n scripts/sweep.sh           → 通过
 ```
 
 > 本轮沙盒复现过用户报告的 GBK 场景：`PYTHONIOENCODING=gbk` 下 `verify_llm_frontend.py` 88/88、
-> `verify_audit_round.py` 37/37、`verify_proxy.py` 64/64；真依赖路径下 `verify_continue.py` 由"35 通过 / 4 失败"变为 **40 通过 / 0 失败**。
+> `verify_audit_round.py` 37/37、`verify_proxy.py` 64/64、`verify_similarity_stage0.py` 84/84；真依赖路径下 `verify_continue.py` 由"35 通过 / 4 失败"变为 **43 通过 / 0 失败**。
 
 ---
 
@@ -341,10 +350,18 @@ bash -n scripts/sweep.sh           → 通过
 | `media-search 操作手册_v4_powershell.md` | Windows PowerShell 发版操作手册 |
 | `media-search 操作手册_v4_linux.md` | Linux bash / WSL 发版操作手册 |
 | `PolySeek_v4_发版Feature说明.md` | 本文 |
-| `docs/实施与审核/*.md` | 13 份历轮审核 / 方案 / 性能 / 修复报告，可追溯每项改动的决策与验证 |
+| `docs/实施与审核/*.md` | 20 份历轮审核 / 方案 / 性能 / 修复报告（含本轮《全项目数据操作审查与修复报告》），可追溯每项改动的决策与验证 |
+| `PolySeek_v4.1_阶段0源码核对与逐文件改造清单.md` | v4.1 阶段 0 源码核对结论、9 处修正、四阶段逐文件改造清单 |
+| `PolySeek_v4.1_原地整理路线B_操作流程与性能评估.md` | 原地整理四步流程、安全原理、异常恢复、性能评估与防再碎片化建议 |
+| `scripts/compact_lancedb.py` / `tools/verification/compare_compact.py` / `verify_compact_plan.py` | 原地整理脚本、前后性能对比、42 项安全护栏契约验证 |
+| `PolySeek_v4.1_阶段0_外置盘碎片环境归因与最优决策.md` | 64637 fragment 环境归因、compaction/换盘操作顺序、根因治理建议与阶段 1 重评门禁 |
+| `PolySeek_v4.1_阶段0_15万级实测分析与开发决策.md` | 149176 行真机实测归因、端到端重算、阶段 1 捆绑交付与阶段 2 推迟决策 |
+| `PolySeek_v4.1_阶段0目标机结果诊断与脚本修正.md` | 目标机首轮实测归因、3 处基准口径修正、端到端加速比重算、阶段 1 候选缓存设计修订与门禁 |
 | `PolySeek_检索相似度CPU-GPU混合加速方案调研.md` + `PolySeek_相似度加速调研附件/` | 检索相似度 CPU/GPU/混合三策略调研、配置与界面设计、基准实测（含 3 张图与预算表） |
-| `tools/verification/*.py` | 10 个可重复运行的验证脚本 + 1 个相似度基准原型 |
+| `tools/verification/*.py` | 11 个可重复运行的验证脚本 + 2 个只读基准原型 |
 
 ---
 
-**结论**：v4 在不改动数据库结构、既有 API 与 CLI 默认行为的前提下，把入库与标注链路从"逐条同步"升级为"带等价性护栏的批量流水线"，把 LLM 从单一 Ollama 升级为 45 服务的可配置体系，补齐了安全退出、GPU 自动选择、代理与网络、跨平台与全量验证能力；发版前最后一轮修复的 4 个回归失败（GBK 编码 + 硬编码沙盒路径）与续测发现的 1 个 GBK 解码失败已全部转绿，`verify_continue.py` 40/40、`pytest` 87+2。
+**结论**：v4 在不改动数据库结构、既有 API 与 CLI 默认行为的前提下，把入库与标注链路从"逐条同步"升级为"带等价性护栏的批量流水线"，把 LLM 从单一 Ollama 升级为 45 服务的可配置体系，补齐了安全退出、GPU 自动选择、代理与网络、跨平台与全量验证能力；发版前最后一轮修复的 4 个回归失败（GBK 编码 + 硬编码沙盒路径）与续测发现的 1 个 GBK 解码失败已全部转绿，`verify_continue.py` 47/47、`pytest` 87+2。
+
+> **v4.1 相似度引擎（不在本次发版范围）**：阶段 0 已交付 `tools/verification/stage0_lance_baseline.py`（真实 Lance Ground Truth vs CPU GEMM 基准，支持 `--self-test` / `--full` / `--out`）、`tools/verification/verify_similarity_stage0.py`（84 项契约与回归护栏）及《PolySeek_v4.1_阶段0源码核对与逐文件改造清单.md》（源码核对结论、9 处修正、逐文件改造清单）。首轮目标机实测发现所测库仅 459 行（非 24 万级正式库），并暴露 3 处基准口径问题，已修正；15 万级真机实测已通过全部正确性门禁，但库在外置盘且存在 **64637 个 fragment**，当前瓶颈为小文件元数据 IO、端到端收益仅 1.05~1.25×；**须先 compaction + 旧版本清理（建议移库到内置盘/剩余空间充足盘）并重跑 `--full --repeat 2` 重评**，方可进入阶段 1。详见《PolySeek_v4.1_阶段0_15万级实测分析与开发决策.md》与《PolySeek_v4.1_阶段0_外置盘碎片环境归因与最优决策.md》（阶段 2 GPU 已推迟）。v4 核心检索路径逐字未动。
