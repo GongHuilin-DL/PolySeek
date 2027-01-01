@@ -7,21 +7,35 @@
 """
 from typing import Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from app.modules.search.tag_expr import MAX_EXPR_LEN, TagExprError, parse as parse_tag_expr
 
 
 class Filters(BaseModel):
     """T-s 结构化条件（第 2 步实装）。全部可空；mode 不算条件。"""
     tags_all: list[str] = Field(default_factory=list)      # 全部命中 → array_has_all
     tags_any: list[str] = Field(default_factory=list)      # 任一命中 → array_has_any
+    tag_expr: str | None = Field(default=None, max_length=MAX_EXPR_LEN)  # 布尔表达式（见 tag_expr.py）
     duration_gte: float | None = None                      # 秒
     duration_lte: float | None = None
     has_mosaic: bool | None = None
     media_type: Literal["image", "video"] | None = None
     mode: Literal["prefilter", "channel", "both"] = "both"
 
+    @field_validator("tag_expr")
+    @classmethod
+    def _check_tag_expr(cls, v):
+        if v is None or not v.strip():
+            return None
+        try:
+            parse_tag_expr(v)          # 只解析、不执行；非法表达式在入口即 422
+        except TagExprError as e:
+            raise ValueError(f"标签表达式不合法: {e}") from e
+        return v
+
     def is_empty(self) -> bool:
-        return not (self.tags_all or self.tags_any or self.media_type
+        return not (self.tags_all or self.tags_any or self.tag_expr or self.media_type
                     or self.has_mosaic is not None
                     or self.duration_gte is not None or self.duration_lte is not None)
 

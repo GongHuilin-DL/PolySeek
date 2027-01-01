@@ -14,6 +14,8 @@ import binascii
 from dataclasses import dataclass
 
 from app.modules.search.dsl import Filters, SearchRequest
+from app.modules.search.tag_expr import (
+    TagExprError, compile_expr, parse as parse_tag_expr, positive_tags)
 
 
 class ChannelNotReadyError(Exception):
@@ -67,6 +69,15 @@ def compile_filters(f: Filters | None) -> str:
         parts.append(f"has_mosaic = {'true' if f.has_mosaic else 'false'}")
     if f.media_type:
         parts.append(f"media_type = {_lit(f.media_type)}")
+    if f.tag_expr:
+        try:
+            expr_sql = compile_expr(parse_tag_expr(f.tag_expr))
+        except TagExprError as e:
+            # DSL 层已校验，这里是防御性兜底；抛同一异常类型以便 router 归 400
+            # 而不是 500，且绝不把异常文本拼进谓词。
+            raise TagExprError(f"标签表达式不合法: {e}") from e
+        if expr_sql:
+            parts.append(expr_sql)
     return " AND ".join(parts)
 
 
@@ -106,7 +117,16 @@ def compile_query(req: SearchRequest) -> ExecutionPlan:
 
     # —— 核心修复：区分"相关性信号"与"纯属性约束" ——
     f = req.filters
-    has_tag_signal = bool(f and (f.tags_all or f.tags_any))
+    # 纯 NOT 表达式（如 !mosaic）不携带相关性信号，不应作为独立召回通道：
+    # 其命中行必然不含该标签，命中率打分会全体同分 → 等权 RRF 噪声。
+    # 它仍会经 fsql 进入 base_where 做硬约束，语义不丢。
+    expr_signal = []
+    if f and f.tag_expr:
+        try:
+            expr_signal = positive_tags(parse_tag_expr(f.tag_expr))
+        except TagExprError:
+            expr_signal = []
+    has_tag_signal = bool(f and (f.tags_all or f.tags_any or expr_signal))
 
     if mode == "channel":
         as_channel = bool(fsql)          # 唯一生效途径，必须保留

@@ -127,11 +127,20 @@ def save_clusters(face_to_person: dict[str, str | None], *, batch: int = 500):
                 existing.person_id = person_id
         s.commit()
     
-        # —— 追加：同步 person_id 到 LanceDB face_vectors（S9：按 vector_id 分块） ——
+        # —— 同步 person_id 到 LanceDB face_vectors（S9：按 vector_id 分块） ——
+        # ★ 两处修复：
+        #   1) 原实现遍历【表内全部 vector_id】，对每行写 face_to_person.get(...)。
+        #      一旦传入的是聚类子集（增量/限定范围），表内其余行的 person_id
+        #      会被写成 None —— 清空历史身份聚类，且与 SQLite faces 表不一致。
+        #      现在只处理本次映射覆盖、且确实存在于表中的 vector_id。
+        #   2) 原实现无条件 upsert 全部行（含 512 维向量），8 万行会重写整表、
+        #      每批一个新 version/fragment。现在做漂移检测：person_id 已等于
+        #      目标值的行不写，既减少额外磁盘占用，也不动无关行。
         db = connect()
         tbl = ensure_face_table(db)
-        ids = [r["vector_id"] for r in
-               tbl.to_lance().to_table(columns=["vector_id"]).to_pylist()]
+        existing = {r["vector_id"] for r in
+                    tbl.to_lance().to_table(columns=["vector_id"]).to_pylist()}
+        ids = [v for v in face_to_person if v in existing]
         size = max(1, int(batch))
         total = 0
         for i in range(0, len(ids), size):
@@ -139,12 +148,17 @@ def save_clusters(face_to_person: dict[str, str | None], *, batch: int = 500):
             part = ids[i:i + size]
             rows = tbl.to_lance().to_table(
                 filter=f"vector_id IN ({_sql_str_list(part)})").to_pylist()
+            fixed = []
             for r in rows:
-                r["person_id"] = face_to_person.get(r["vector_id"])
-            if rows:
-                upsert_rows(tbl, rows)
-                total += len(rows)
-        print(f"✓ LanceDB person_id 已同步 ({total} 行)")
+                want = face_to_person.get(r["vector_id"])
+                if r.get("person_id") == want:
+                    continue
+                r["person_id"] = want
+                fixed.append(r)
+            if fixed:
+                upsert_rows(tbl, fixed)
+                total += len(fixed)
+        print(f"✓ LanceDB person_id 已同步 ({total} 行变更 / {len(ids)} 行参与聚类)")
 
     n_clustered = sum(1 for pid in face_to_person.values() if pid is not None)
     print(f"✓ 保存聚类结果: {n_clustered}/{len(face_to_person)} 个人脸已分配身份")

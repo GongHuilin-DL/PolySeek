@@ -186,7 +186,13 @@ settings = types.SimpleNamespace(
     data_dir=Path(_TMP.name))
 stub("app.core.config", settings=settings)
 lc = load("app/infra/lancedb_client.py", "app.infra.lancedb_client")
-models = stub("app.infra.models", Asset=Asset, Tag=Tag, AssetTag=AssetTag, AuditLog=AuditLog)
+_AUDIT_SOURCES = ("web", "api", "cli", "worker")
+def _norm_src(v):
+    s = str(v or "").strip().lower()
+    return s if s in _AUDIT_SOURCES else "worker"
+models = stub("app.infra.models", Asset=Asset, Tag=Tag, AssetTag=AssetTag,
+              AuditLog=AuditLog, AUDIT_SOURCES=_AUDIT_SOURCES,
+              normalize_audit_source=_norm_src)
 stub("app.infra.db", SessionLocal=lambda: None)
 fsw = load("app/core/fs_walk.py", "app.core.fs_walk"); sys.modules["app.core"].fs_walk = fsw
 ing = load("app/core/ingest.py", "app.core.ingest")

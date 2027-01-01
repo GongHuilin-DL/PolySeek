@@ -11,6 +11,7 @@ import hashlib
 import io
 import json
 import logging
+import time
 import uuid
 from bisect import bisect_right
 from dataclasses import dataclass
@@ -26,8 +27,11 @@ from app.core import graceful_exit as graceful
 from app.core.config import settings
 from app.core.fs_walk import IMG_EXT, VID_EXT, canon
 from app.infra.db import SessionLocal
-from app.infra.lancedb_client import sql_lit, sync_projection, sync_projections, upsert_rows
-from app.infra.models import Asset, AssetTag, AuditLog, Tag
+from app.infra.lancedb_client import (
+    maybe_reclaim, purge_vectors_for_assets, restore_purged_vectors, sql_lit,
+    sync_projection_all, sync_projections_all, upsert_rows,
+)
+from app.infra.models import Asset, AssetTag, AuditLog, Tag, normalize_audit_source
 
 logger = logging.getLogger("ingest")
 
@@ -48,6 +52,23 @@ class _BatchCtx:
     a: object
     is_new: bool
     tags: list[str]
+
+
+def _dedup_rows_by_vid(rows: list[dict]) -> list[dict]:
+    """按 vector_id 去重，保留最后一次出现的行（与逐文件「后写覆盖前写」一致）。
+
+    同一批里若多个路径解析到同一个资产（同哈希换位置 / DB 已有同哈希资产），
+    会产出多条相同 vector_id 的 media/face 行；merge_insert 一次收到重复主键
+    行为不确定。正常路径 vector_id 全不同，此函数是 no-op（返回原列表）。
+    """
+    if len(rows) < 2:
+        return rows
+    last: dict[str, int] = {}
+    for i, r in enumerate(rows):
+        last[r["vector_id"]] = i
+    if len(last) == len(rows):
+        return rows
+    return [r for i, r in enumerate(rows) if last[r["vector_id"]] == i]
 
 
 def sha256(p: Path) -> str:
@@ -103,9 +124,12 @@ def _audit(operator: str, action: str, asset_id: str, source: str) -> None:
     try:
         with SessionLocal() as s:
             s.add(AuditLog(operator=operator, action=action,
-                           target_ids=json.dumps([asset_id]), source=source))
+                           target_ids=json.dumps([asset_id]),
+                           source=normalize_audit_source(source)))
             s.commit()
     except Exception as e:
+        # watchdog 传的是 source="watcher"，不在 AuditLog 的 CHECK 白名单里，
+        # 曾导致每条审计都 IntegrityError 又被吞掉；归一化后不会再静默丢审计。
         logger.debug(f"审计写入跳过: {type(e).__name__}: {e}")
 
 
@@ -160,9 +184,10 @@ class MediaIngestor:
                     ensure_tags(s, a.asset_id, tags)
                     s.flush()
                     s.refresh(a)
-                    sync_projection(self.tbl, a.asset_id,
-                                    tags=asset_tags(s, a.asset_id), duration=a.duration,
-                                    has_mosaic=a.has_mosaic, is_searchable=a.is_searchable)
+                    sync_projection_all(self.tbl, self.ftbl, a.asset_id,
+                                        tags=asset_tags(s, a.asset_id), duration=a.duration,
+                                        has_mosaic=bool(a.has_mosaic),
+                                        is_searchable=bool(a.is_searchable))
                     s.commit()
                 return Outcome("skip", a.asset_id, a.media_type)
 
@@ -284,11 +309,15 @@ class MediaIngestor:
 
         if not rows:
             raise RuntimeError("未抽到任何帧（解码失败或视频为空）")
-        # 先算完再删旧行：嵌入失败不会丢已有数据
+        # 先算完再删旧行：嵌入失败不会丢已有数据。
+        # ★ 删除失败必须抛：旧行仍在时写新行会留下「同一资产两套帧」的重复向量，
+        #   且 sqlite 事务随后回滚、无法靠重跑自愈。抛出后由 ingest() 捕获 →
+        #   SQLite 回滚 → 旧向量原样保留，下次重跑覆盖（幂等）。
         try:
             self.tbl.delete(f"asset_id = {sql_lit(a.asset_id)}")
-        except Exception:
-            pass
+        except Exception as e:
+            raise RuntimeError(f"清理旧视频帧失败（已保留旧数据）: "
+                               f"{type(e).__name__}: {e}") from e
         upsert_rows(self.tbl, rows)
         return len(rows)
 
@@ -311,7 +340,10 @@ class MediaIngestor:
         try:
             self.ftbl.delete(f"asset_id = {sql_lit(asset_id)}")
         except Exception as e:
-            logger.warning(f"清理旧人脸行失败 {asset_id[:8]}: {type(e).__name__}: {e}")
+            # 旧行仍在时写新行 → 幽灵人脸（F 通道重复召回）且不可自愈；
+            # 必须中断本资产的入库，让 SQLite 回滚，旧数据原样保留。
+            raise RuntimeError(f"清理旧人脸行失败 {asset_id[:8]}（已保留旧数据）: "
+                               f"{type(e).__name__}: {e}") from e
         if rows:
             upsert_rows(self.ftbl, rows)
 
@@ -464,29 +496,73 @@ class MediaIngestor:
     def ingest_batch(self, paths, *, tags=(), force: bool = False, faces: bool = True,
                      faces_video: bool = False, batch_size: int = 16,
                      prefetch: int | None = None, verify: bool = True,
-                     epsilon: float = 1e-5):
+                     epsilon: float = 1e-5, reclaim_every: int = 0,
+                     reclaim_interval: float = 0, on_reclaim=None,
+                     on_progress=None, embed_recheck_every: int = 0):
         """批量入口：每批「1 次读 → 1 次推理 → 1 次 SQLite commit → 1 次 Lance 写」。
 
         * checkpoint 只落在批边界（视频批=1，即单视频完成处），保证原子单元不被撕开；
         * `--batch 1` 由脚本层直接走现有 ingest()，本方法不会被调用；
         * 已入库一律 skip；只有 --force 才重算；version_ok 的双标签语义原样保留。
+
+        在线回收（默认全关闭，行为逐字不变）：
+          reclaim_every=N 每 N 批、reclaim_interval=T 每 T 秒（两者取先到者），
+          在【批边界 + SQLite commit 之后】回收当前版本不再引用的旧 data files，
+          使磁盘占用不再随入库线性增长。回收只删旧版本文件、不改任何行值；
+          失败只告警不中断入库。启用前提：期间无其它 reader/writer 持有旧版本句柄。
+          on_reclaim(dict) 可选回调，供 CLI 打印/计数。
         """
         out: list[Outcome] = []
+        n_batch = 0
+        last_reclaim = time.monotonic()
         for chunk in self._partition_batches([Path(x) for x in paths], batch_size):
             graceful.checkpoint("ingest_batch:batch-start")
             out.extend(self._ingest_chunk(chunk, tags=tags, force=force, faces=faces,
                                          faces_video=faces_video, prefetch=prefetch,
-                                         verify=verify, epsilon=epsilon))
+                                         verify=verify, epsilon=epsilon,
+                                         embed_recheck_every=embed_recheck_every))
+            n_batch += 1
+            # 真实进度：中途 Ctrl+C / 关终端时 script_guard 的断点提示不再
+            # 停在 "已处理 0/N"（旧版只在 ingest_batch 整体返回后才赋值）。
+            if on_progress:
+                try:
+                    on_progress(len(out))
+                except Exception:
+                    pass
             graceful.checkpoint("ingest_batch:batch-end")
+            if not (reclaim_every > 0 or reclaim_interval > 0):
+                continue
+            by_count = reclaim_every > 0 and n_batch % int(reclaim_every) == 0
+            by_time = (reclaim_interval > 0
+                       and time.monotonic() - last_reclaim >= float(reclaim_interval))
+            if not (by_count or by_time):
+                continue
+            # 批边界：上一批 SQLite 已 commit、Lance 写已完成，无在途写。
+            for t in (self.tbl, self.ftbl):
+                if t is None:
+                    continue
+                try:
+                    r = maybe_reclaim(t, min_interval=0, print_skip=False)
+                except Exception as e:
+                    logger.warning(f"在线回收异常（已忽略）: {type(e).__name__}: {e}")
+                    continue
+                if r is None:
+                    continue
+                if not r.get("ok"):
+                    logger.warning(f"在线回收未生效 {r.get('key')}: {r.get('detail')}")
+                if on_reclaim:
+                    on_reclaim(r)
+            last_reclaim = time.monotonic()
         return out
 
     def _ingest_chunk(self, chunk, *, tags, force, faces, faces_video, prefetch,
-                      verify, epsilon):
+                      verify, epsilon, embed_recheck_every=0):
         """错误隔离：批内任何非停机异常 → 回退为现状逐文件 ingest()，行为完全等价。"""
         try:
             return self._ingest_chunk_fast(chunk, tags=tags, force=force, faces=faces,
                                           faces_video=faces_video, prefetch=prefetch,
-                                          verify=verify, epsilon=epsilon)
+                                          verify=verify, epsilon=epsilon,
+                                          embed_recheck_every=embed_recheck_every)
         except graceful.ShutdownRequested:
             raise
         except Exception as e:
@@ -520,7 +596,7 @@ class MediaIngestor:
         return a
 
     def _ingest_chunk_fast(self, chunk, *, tags, force, faces, faces_video, prefetch,
-                           verify, epsilon):
+                           verify, epsilon, embed_recheck_every=0):
         posix = [p.resolve().as_posix() for p in chunk]
         workers = prefetch or min(8, max(1, len(chunk)))
         # 按输入路径归位 Outcome，保证 ingest_batch 返回顺序与 paths 严格一致
@@ -551,7 +627,14 @@ class MediaIngestor:
                 select(Asset).where(Asset.file_hash.in_(hashes))).scalars().all()} if hashes else {}
 
             # ---- 3. 解析资产：内存索引优先，冲突时精确回退原 OR 查询 ----
+            # ★ 批内同哈希去重：assets.file_hash 是 UNIQUE 列。逐文件 ingest() 靠
+            #   OR 查询命中「同哈希换位置」从而只建一次资产；批量路径若各自
+            #   _create_asset_from_blob，第二条 flush 就违反 UNIQUE 约束 → 整批
+            #   回退成 batch=1。外置盘上大量同内容 1x1 占位图时会反复触发。
+            #   本批内后续同哈希项直接按「已入库」skip，与逐文件结果逐字一致。
             resolved: list[_BatchItem] = []
+            seen_hash: set[str] = set()
+            intra_dup: list[tuple[str, str]] = []        # (posix, h)
             for (p, pp, _a), data, h in zip(need, datas, hash_list):
                 cand_hash, cand_path = by_hash.get(h), by_path.get(pp)
                 if (cand_hash is not None and cand_path is not None
@@ -562,43 +645,53 @@ class MediaIngestor:
                     a = cand_hash
                 else:
                     a = cand_path
+                if h in seen_hash:
+                    intra_dup.append((pp, h))
+                    continue
+                seen_hash.add(h)
                 resolved.append(_BatchItem(p=p, posix=pp, data=data, h=h, a=a))
 
             # ---- 4. skip 分支：只补标签与投影，值全部取自 SQLite 真实字段 ----
+            # ★ 全量续跑性能修复：--tags 下对已入库资产逐个 ensure_tags（每资产
+            #   2 次查询 + flush）在 23 万文件规模上是约 46 万次 SQL 往返。
+            #   改为一次 ensure_tags_batch；s.refresh 与 asset_tags 仍逐资产，
+            #   保证触发器读回值与 tags 列顺序与逐文件 ingest() 逐字一致。
             proj_updates: dict = {}
             work: list[_BatchItem] = []
-            for pp, a in skip_items:
+            skip_assets: list[tuple[str, object]] = list(skip_items)
+            for r in resolved:
+                if r.a is not None and version_ok(r.a.embedding_model_version) and not force:
+                    skip_assets.append((r.posix, r.a))
+                else:
+                    work.append(r)
+            if tags and skip_assets:
+                ensure_tags_batch(s, [a.asset_id for _pp, a in skip_assets], tags)
+                s.flush()
+            for pp, a in skip_assets:
                 if tags:
-                    ensure_tags(s, a.asset_id, tags)
-                    s.flush()
                     s.refresh(a)
                     proj_updates[a.asset_id] = {
                         "tags": asset_tags(s, a.asset_id), "duration": a.duration,
                         "has_mosaic": a.has_mosaic, "is_searchable": a.is_searchable,
                     }
                 order_map[pp] = Outcome("skip", a.asset_id, a.media_type)
-            for r in resolved:
-                if r.a is not None and version_ok(r.a.embedding_model_version) and not force:
-                    if tags:
-                        ensure_tags(s, r.a.asset_id, tags)
-                        s.flush()
-                        s.refresh(r.a)
-                        proj_updates[r.a.asset_id] = {
-                            "tags": asset_tags(s, r.a.asset_id), "duration": r.a.duration,
-                            "has_mosaic": r.a.has_mosaic, "is_searchable": r.a.is_searchable,
-                        }
-                    order_map[r.posix] = Outcome("skip", r.a.asset_id, r.a.media_type)
-                else:
-                    work.append(r)
 
             # ---- 5. 批量事务：一次建资产 / 一次标签关联 / 一次 flush / 一次 tags 查询 ----
             ctxs: list[_BatchCtx] = []
             if work:
                 asset_ids, new_ids = [], set()
+                # 二级防御：即使 intra_dup 判定被绕过，也不允许本批内出现
+                # 两个 file_hash 相同的新建 Asset（UNIQUE 约束硬失败）。
+                by_hash_new: dict[str, object] = {}
                 for r in work:
                     if r.a is None:
-                        r.a = self._create_asset_from_blob(s, r.p, r.posix, r.h, r.data)
-                        new_ids.add(r.a.asset_id)     # flush 后 s.new 已清空，须显式记录
+                        r.a = by_hash_new.get(r.h)
+                        if r.a is None:
+                            r.a = self._create_asset_from_blob(s, r.p, r.posix, r.h, r.data)
+                            new_ids.add(r.a.asset_id)  # flush 后 s.new 已清空，须显式记录
+                            by_hash_new[r.h] = r.a
+                    else:
+                        by_hash_new.setdefault(r.h, r.a)
                     if r.a.file_path != r.posix:
                         r.a.file_path = r.posix      # 同哈希换位置，纠正路径（与 ingest 一致）
                     asset_ids.append(r.a.asset_id)
@@ -616,6 +709,22 @@ class MediaIngestor:
                                           is_new=r.a.asset_id in new_ids,
                                           tags=tags_map.get(r.a.asset_id, [])))
 
+            # 本批内同内容重复文件：资产已由同哈希的首个文件创建/复用，此处按
+            # 逐文件 ingest() 的「命中 OR 查询 → skip」语义补结果与标签投影。
+            owner_by_hash = {r.h: r.a for r in resolved if r.a is not None}
+            for pp, h in intra_dup:
+                a = owner_by_hash.get(h)
+                if a is not None and tags:
+                    ensure_tags(s, a.asset_id, tags)
+                    s.flush()
+                    s.refresh(a)
+                    proj_updates[a.asset_id] = {
+                        "tags": asset_tags(s, a.asset_id), "duration": a.duration,
+                        "has_mosaic": a.has_mosaic, "is_searchable": a.is_searchable,
+                    }
+                order_map[pp] = Outcome("skip", a.asset_id if a is not None else None,
+                                        a.media_type if a is not None else None)
+
             # ---- 6. GPU/CPU 批量推理 + 单次读取复用 ----
             media_rows: list[dict] = []
             face_rows: list[dict] = []
@@ -626,8 +735,12 @@ class MediaIngestor:
             vid_ctxs = [c for c in ctxs if c.a.media_type == "video"]
 
             if img_ctxs:
+                # 默认 0 时调用形式与旧版逐字相同（stub / 第三方 embedder 兼容）
+                _ekw = {"verify": verify, "epsilon": epsilon}
+                if embed_recheck_every > 0:
+                    _ekw["recheck_every"] = embed_recheck_every
                 vecs = self.embedder.embed_images_bytes(
-                    [c.item.data for c in img_ctxs], verify=verify, epsilon=epsilon)
+                    [c.item.data for c in img_ctxs], **_ekw)
                 for c, vec in zip(img_ctxs, vecs):
                     row = self._row_base(c.a, c.tags)
                     row.update(vector_id=c.a.asset_id, vector=vec.tolist(),
@@ -648,7 +761,8 @@ class MediaIngestor:
             for c in vid_ctxs:
                 mrows, frows = self._video_frames_batch(
                     c, do_faces=do_faces, faces_video=faces_video,
-                    verify=verify, epsilon=epsilon, max_workers=workers)
+                    verify=verify, epsilon=epsilon, max_workers=workers,
+                    embed_recheck_every=embed_recheck_every)
                 media_rows.extend(mrows)
                 face_rows.extend(frows)
                 n_rows_by_asset[c.a.asset_id] = len(mrows)
@@ -658,24 +772,53 @@ class MediaIngestor:
 
             # ---- 7. 批量 Lance 写：先算完再删旧行，与现状删除语义完全一致 ----
             if proj_updates:
-                sync_projections(self.tbl, proj_updates)
-            for c in vid_ctxs:
-                # 对应 _video_rows：嵌入全部算完后才删旧行，异常不会丢已有数据
+                # 两表共用同一份 SQLite 权威投影；face_tbl 为 None 时等价于原单表行为
+                sync_projections_all(self.tbl, self.ftbl, proj_updates)
+            def _del_old(tbl, ids, label):
+                """目标行集合与改造前逐条 delete 完全一致；失败回退原逐条语义。
+
+                ★ 一致性修复：删除失败绝不能静默继续写新行（会留下重复/幽灵
+                向量且 SQLite 回滚后无法自愈）。两条路径都失败时抛异常，由
+                _ingest_chunk 回退逐文件；此时 media_rows / face_rows 尚未写入，
+                SQLite 事务回滚后旧数据原样保留。
+                """
+                ids = list(dict.fromkeys(ids))
+                if not ids:
+                    return
                 try:
-                    self.tbl.delete(f"asset_id = {sql_lit(c.a.asset_id)}")
-                except Exception:
-                    pass
-            if do_faces:
-                for aid in set(face_asset_ids):
-                    # 对应 _replace_face_rows：重新入库后确实没有脸也要清旧行
+                    # 护栏自带「备份 + 分块删 + 失败恢复」，杜绝删了一半
+                    purge_vectors_for_assets((tbl,), ids)
+                    return
+                except Exception as e:
+                    logger.warning(f"{label} 批量 delete 失败，回退逐条: "
+                                   f"{type(e).__name__}: {e}")
+                    first_err = e
+                backup = []
+                for aid in ids:
                     try:
-                        self.ftbl.delete(f"asset_id = {sql_lit(aid)}")
+                        rows = tbl.to_lance().to_table(
+                            filter=f"asset_id = {sql_lit(aid)}").to_pylist()
+                        if rows:
+                            backup.append((tbl, rows))
+                        tbl.delete(f"asset_id = {sql_lit(aid)}")
                     except Exception as e:
-                        logger.warning(f"清理旧人脸行失败 {aid[:8]}: {type(e).__name__}: {e}")
+                        restore_purged_vectors(backup)
+                        raise RuntimeError(
+                            f"{label} 清理旧行失败 {aid[:8]}（已保留旧数据）: "
+                            f"{type(e).__name__}: {e}") from first_err
+
+            if vid_ctxs:
+                # 对应 _video_rows：嵌入全部算完后才删旧行，异常不会丢已有数据。
+                _del_old(self.tbl, [c.a.asset_id for c in vid_ctxs], "media")
+            if do_faces:
+                # 对应 _replace_face_rows：重新入库后确实没有脸也要清旧行。
+                # 这是 --faces 时 version 数的大头（原来每图一次 delete），
+                # 合并后从「图片数」降到「批数 / 500」量级。
+                _del_old(self.ftbl, set(face_asset_ids), "face")
             if media_rows:
-                upsert_rows(self.tbl, media_rows)
+                upsert_rows(self.tbl, _dedup_rows_by_vid(media_rows))
             if face_rows:
-                upsert_rows(self.ftbl, face_rows)
+                upsert_rows(self.ftbl, _dedup_rows_by_vid(face_rows))
 
             # ---- 8. 每批 1 次 SQLite commit ----
             for c in ctxs:
@@ -695,7 +838,8 @@ class MediaIngestor:
                 else Outcome("error", message="批内结果缺失") for pp in posix]
 
     def _video_frames_batch(self, c: _BatchCtx, *, do_faces: bool, faces_video: bool,
-                            verify: bool, epsilon: float, max_workers: int):
+                            verify: bool, epsilon: float, max_workers: int,
+                            embed_recheck_every: int = 0):
         """视频单次解码：一次 grab 循环同时产出 SigLIP 与人脸两种既有编码字节。
 
         与 _video_rows + _faces_video 逐字段等价：
@@ -746,7 +890,10 @@ class MediaIngestor:
 
         if not siglip_bytes:
             raise RuntimeError("未抽到任何帧（解码失败或视频为空）")
-        vecs = self.embedder.embed_images_bytes(siglip_bytes, verify=verify, epsilon=epsilon)
+        _ekw = {"verify": verify, "epsilon": epsilon}
+        if embed_recheck_every > 0:
+            _ekw["recheck_every"] = embed_recheck_every
+        vecs = self.embedder.embed_images_bytes(siglip_bytes, **_ekw)
         base = self._row_base(a, c.tags)
         mrows = []
         for vec, (frame_idx, ts, scene_id) in zip(vecs, metas):
@@ -821,7 +968,8 @@ def audit_many(items) -> None:
         with SessionLocal() as s:
             for operator, action, asset_id, source in items:
                 s.add(AuditLog(operator=operator, action=action,
-                               target_ids=json.dumps([asset_id]), source=source))
+                               target_ids=json.dumps([asset_id]),
+                               source=normalize_audit_source(source)))
             s.commit()
     except Exception:
         for operator, action, asset_id, source in items:

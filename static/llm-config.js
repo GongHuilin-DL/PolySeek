@@ -189,6 +189,11 @@
   }
 
   window.initLlmConfig = async function () {
+    // 与 admin.html 的「面板首次自动任务」配合的二次护栏：
+    // 只在首次进入 LLM 配置页时自动初始化一次；之后切走再切回不自动做任何事。
+    // 「🔄 刷新状态」走 refreshLlmStatus()，不受 inited 限制，随时可手动触发。
+    // F5 / Ctrl+F5 会重新加载本脚本，inited 复位，首次自动任务照常执行。
+    if (inited) return;
     try {
       await loadProviders();
       fillConfigProviderSelects();

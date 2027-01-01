@@ -33,6 +33,9 @@ from app.modules.admin.reconcile import (
 )
 from app.modules.admin.service import delete_asset
 from app.modules.annotation.service import AnnotationService, build_index_propagator
+from app.modules.admin import tag_stats as tag_stats_mod
+from app.modules.search.tag_expr import (
+    TagExprError, compile_expr, describe, parse as parse_tag_expr)
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 logger = logging.getLogger("admin")
@@ -42,8 +45,9 @@ logger = logging.getLogger("admin")
 def get_annotation_service() -> AnnotationService:
     db = connect()
     media_tbl = ensure_media_table(db)
+    face_tbl = ensure_face_table(db, settings.face_dim)
     return AnnotationService(
-        SessionLocal, propagator=build_index_propagator(SessionLocal, media_tbl))
+        SessionLocal, propagator=build_index_propagator(SessionLocal, media_tbl, face_tbl))
 
 
 def _face_table():
@@ -310,6 +314,93 @@ def reconcile_report(
         print(f"[reconcile] ✗ 内部错误:\n{tb}", flush=True)
         raise HTTPException(500, detail={"error": f"{type(e).__name__}: {e}",
                                          "traceback": tb})
+
+
+# ---------- 标签参考 / 标签表达式 ----------
+def _node_rule_overlay() -> dict:
+    """规则化节点标签视图：登记值 + 正则命中 - 白名单。
+
+    任何异常都退回原「只读 node_tags.json」语义，绝不让标签统计端点 500。
+    """
+    try:
+        from app.modules.admin import node_tag_rules as ntr
+        v = ntr.view()
+        return {"node_tags": v["node_tags"], "node_tag_rules": v}
+    except Exception as e:
+        return {"node_tags": tag_stats_mod.read_node_tags(),
+                "node_tag_rules": {"enabled": False,
+                                   "error": f"{type(e).__name__}: {e}",
+                                   "patterns": [], "whitelist": [], "whitelist_keys": [],
+                                   "node_tags": tag_stats_mod.read_node_tags()}}
+
+
+@router.get("/tag-stats")
+def get_tag_stats():
+    """读取离线统计文件；未生成时给出可执行提示，不抛 500。"""
+    data = tag_stats_mod.read_stats()
+    if data is None:
+        # node_tags.json 由 ingest_all --tags 独立维护，可能先于统计文件存在；
+        # 此时也必须返回，否则 UI「显示节点信息」开关在生成统计前完全失效。
+        return {"available": False,
+                "node_tags": tag_stats_mod.read_node_tags(),
+                **_node_rule_overlay(),
+                "hint": "尚未生成标签统计：运行 python scripts/tag_stats.py 或点页面「扫描标签」"}
+    # 统计文件可能是规则启用前生成的，用实时视图叠加，保证开关与规则即刻生效
+    return {"available": True, **data, **_node_rule_overlay()}
+
+
+class NodeTagRulesRequest(BaseModel):
+    enabled: bool = True
+    patterns: list[str] = []
+    whitelist: list[str] = []
+    reset: bool = False
+
+
+@router.get("/node-tag-rules")
+def get_node_tag_rules():
+    """只读：当前规则、白名单、规则命中的节点标签与保护明细。"""
+    try:
+        return _node_rule_overlay()["node_tag_rules"]
+    except Exception as e:
+        raise HTTPException(500, detail={"error": f"{type(e).__name__}: {e}"})
+
+
+@router.post("/node-tag-rules")
+def save_node_tag_rules(body: NodeTagRulesRequest):
+    """保存命名规则 / 白名单（只写 node_tag_rules.json）；非法正则 400 且不落盘。"""
+    from app.modules.admin.node_tag_rules import NodeTagRuleError, save_rules
+    try:
+        v = save_rules(enabled=body.enabled, patterns=body.patterns,
+                       whitelist=body.whitelist, reset=body.reset)
+    except NodeTagRuleError as e:
+        raise HTTPException(400, detail={"code": "invalid_node_tag_rule", "detail": str(e)})
+    except OSError as e:
+        raise HTTPException(500, detail={"error": f"规则文件写入失败: {type(e).__name__}: {e}"})
+    return {"status": "ok", "path": str(settings.data_dir / "node_tag_rules.json"),
+            "node_tags": v["node_tags"], "node_tag_rules": v}
+
+
+@router.post("/tag-stats/refresh")
+def refresh_tag_stats(include_lance: bool = Query(False)):
+    """页面触发离线重扫并持久化；只读数据库，仅写 tag_stats.json。
+
+    include_lance=True 会扫描两表 tags 投影列做一致性核对，大库较慢，默认关闭。
+    """
+    try:
+        r = tag_stats_mod.refresh(include_lance=include_lance)
+    except Exception as e:
+        raise HTTPException(500, detail={"error": f"{type(e).__name__}: {e}"})
+    return {"status": "ok", "path": r["path"], **r["stats"]}
+
+
+@router.get("/tag-expr/validate")
+def validate_tag_expr(expr: str = Query("", max_length=2000)):
+    """只读校验标签表达式，返回标签清单与谓词摘要，供 UI 即时反馈。"""
+    try:
+        node = parse_tag_expr(expr)
+    except TagExprError as e:
+        raise HTTPException(400, detail={"code": "invalid_tag_expr", "detail": str(e)})
+    return {"valid": True, **describe(node), "predicate": compile_expr(node)}
 
 
 # ---------- 人脸身份 ----------

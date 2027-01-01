@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -30,7 +31,8 @@ from app.core.ingest import asset_tags_batch
 from app.infra.db import SessionLocal
 from app.infra.lancedb_client import (
     sql_lit,
-    connect, ensure_face_table, ensure_media_table, maybe_optimize as maybe_optimize_tbl,
+    connect, ensure_face_table, ensure_media_table,
+    maybe_optimize as maybe_optimize_tbl, maybe_reclaim,
     upsert_rows,
 )
 from app.infra.models import Asset
@@ -152,7 +154,17 @@ def _run():
                     help="Q5-B 跨进程 optimize 时间窗秒数，0=现状")
     ap.add_argument("--no-optimize", action="store_true",
                     help="跳过末尾 optimize，由巡检收尾点统一整理（默认 False=现状）")
+    # ---- 入库期磁盘回收（默认全关闭，行为逐字不变） ----
+    ap.add_argument("--reclaim-every", type=int, default=0,
+                    help="每 N 批回收旧版本 data files（0=关闭）；推荐 64")
+    ap.add_argument("--reclaim-interval", type=float, default=0,
+                    help="每 T 秒回收一次（0=关闭），与 --reclaim-every 取先到者")
+    ap.add_argument("--final-reclaim", action="store_true",
+                    help="末尾额外做一次回收（替代只 optimize 不释放空间的现状）")
     args = ap.parse_args()
+    if args.no_optimize and args.optimize_min_interval:
+        print(f"⚠ --no-optimize 已跳过末尾 optimize，"
+              f"--optimize-min-interval {args.optimize_min_interval} 本次不生效（可省略该参数）")
 
     src: Path = args.data_dir
     print("=" * 64)
@@ -278,6 +290,25 @@ def _run():
             out.append(cur)
         return out
 
+    reclaim_stat = {"calls": 0, "ok": 0, "failed": 0}
+
+    def do_reclaim():
+        r = maybe_reclaim(face_tbl, min_interval=0, print_skip=False)
+        if r is None:
+            return
+        reclaim_stat["calls"] += 1
+        if r.get("ok"):
+            reclaim_stat["ok"] += 1
+        else:
+            reclaim_stat["failed"] += 1
+            print(f"  [WARN] 在线回收未生效: {r.get('detail', '')[:200]}")
+
+    if args.reclaim_every or args.reclaim_interval:
+        print(f"在线回收: every={args.reclaim_every} 批 / interval={args.reclaim_interval}s"
+              f"（批边界执行，不改任何行值；需先停服与其它入库进程）")
+    n_batch = 0
+    last_reclaim = time.monotonic()
+
     with SessionLocal() as s:
         for chunk in partition(files, args.batch):
             graceful.checkpoint("ingest_faces:batch")
@@ -309,8 +340,24 @@ def _run():
                         f1 += len(rows)
             counters[0] += a1; counters[1] += f1; counters[2] += s1
             counters[3] += n1; counters[4] += e1
+            n_batch += 1
             graceful.checkpoint("ingest_faces:batch-end")
+            if not (args.reclaim_every > 0 or args.reclaim_interval > 0):
+                continue
+            by_count = args.reclaim_every > 0 and n_batch % args.reclaim_every == 0
+            by_time = (args.reclaim_interval > 0
+                       and time.monotonic() - last_reclaim >= args.reclaim_interval)
+            if by_count or by_time:
+                do_reclaim()
+                last_reclaim = time.monotonic()
     n_asset, n_face, n_skip, n_noface, n_err = counters
+
+    if args.final_reclaim:
+        print("\n[FINAL-RECLAIM] 回收当前版本之外的旧 data files ...")
+        do_reclaim()
+    if reclaim_stat["calls"]:
+        print(f"在线回收: 调用 {reclaim_stat['calls']} 次，成功 {reclaim_stat['ok']}，"
+              f"跳过/失败 {reclaim_stat['failed']}（失败不影响入库结果）")
 
     if not args.no_optimize:
         try:

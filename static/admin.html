@@ -102,8 +102,46 @@
                         </select>
                     </div>
                     <div class="md:col-span-3">
-                        <label class="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">标签过滤 (逗号分隔)</label>
-                        <input type="text" id="search-tags" placeholder="例如: 卧室, 吊带" class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-3 py-2 text-sm">
+                        <label class="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">标签表达式 <span class="text-xs font-normal text-slate-400">（AND / OR / NOT / 括号，逗号=OR）</span></label>
+                        <input type="text" id="search-tags" placeholder="例如: 卧室 AND (吊带 OR 睡衣) AND !NodeB" class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-3 py-2 text-sm">
+                    </div>
+                </div>
+                <div class="mt-3 flex flex-wrap items-center gap-4 text-sm">
+                    <label class="flex items-center gap-2 cursor-pointer select-none">
+                        <span class="text-slate-600 dark:text-slate-400">标签作用方式</span>
+                        <select id="search-tag-mode" class="rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-sm px-2 py-1.5">
+                            <option value="both" selected>检索 + 结果复核（推荐）</option>
+                            <option value="retrieval">仅参与检索（服务端谓词）</option>
+                            <option value="post">仅过滤结果（客户端）</option>
+                        </select>
+                    </label>
+                    <label class="flex items-center gap-2 cursor-pointer select-none" title="关闭后结果卡片不显示节点标签（--tags 登记值 + 命名规则命中 - 白名单），规则可在「标签参考」中配置">
+                        <input type="checkbox" id="search-show-node-tags" checked class="w-4 h-4" style="accent-color:rgb(var(--c-primary))">
+                        <span class="text-slate-700 dark:text-slate-300">显示节点信息</span>
+                    </label>
+                    <button onclick="loadTagStats(true)" class="text-sm px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 hover:border-primary">🏷️ 标签参考</button>
+                    <button onclick="refreshTagStats()" class="text-sm px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 hover:border-primary">🔄 扫描标签</button>
+                    <span id="tag-stats-hint" class="text-xs text-slate-400"></span>
+                </div>
+                <div id="tag-stats-panel" class="hidden mt-3 p-4 bg-slate-50 dark:bg-slate-900/50 rounded-lg border border-slate-200 dark:border-slate-700">
+                    <div id="tag-stats-body" class="text-sm text-slate-600 dark:text-slate-400"></div>
+                    <div id="node-rules-box" class="mt-4 pt-4 border-t border-slate-200 dark:border-slate-700">
+                        <div class="flex flex-wrap items-center gap-3 mb-2">
+                            <label class="flex items-center gap-2 cursor-pointer select-none">
+                                <input type="checkbox" id="node-rules-enabled" checked class="w-4 h-4" style="accent-color:rgb(var(--c-primary))">
+                                <span class="text-sm font-medium text-slate-700 dark:text-slate-300">按命名规则识别节点标签（避免逐个列举）</span>
+                            </label>
+                            <button onclick="saveNodeTagRules()" class="sbtn sbtn-primary">💾 保存规则</button>
+                            <button onclick="resetNodeTagRules()" class="sbtn">↩ 恢复默认</button>
+                            <span id="node-rules-hint" class="text-xs text-slate-400"></span>
+                        </div>
+                        <div class="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                            <div><label class="block mb-1 text-slate-600 dark:text-slate-400">命名规则（Python 正则，每行一条，fullmatch 忽略大小写）</label>
+                                <textarea id="node-rules-patterns" rows="3" oninput="tagState.rulesDirty=true" class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-2 py-1.5 text-xs" placeholder="node[-_][a-z0-9]+(?:--[a-z0-9_-]+)*"></textarea></div>
+                            <div><label class="block mb-1 text-slate-600 dark:text-slate-400">白名单（标签名，逗号或换行分隔；命中即不隐藏）</label>
+                                <textarea id="node-rules-whitelist" rows="3" oninput="tagState.rulesDirty=true" class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-2 py-1.5 text-xs" placeholder="例: nodebook, NodeA"></textarea></div>
+                        </div>
+                        <div id="node-rules-preview" class="mt-2 text-xs text-slate-500 dark:text-slate-400"></div>
                     </div>
                 </div>
                 <div class="mt-4 flex flex-wrap justify-end items-center gap-4">
@@ -209,7 +247,7 @@
         <!-- 人脸身份面板 -->
         <div id="panel-persons" class="panel hidden space-y-6">
             <div class="bg-white dark:bg-slate-800 p-4 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700 flex flex-wrap items-center gap-3">
-                <button onclick="loadPersons()" class="sbtn sbtn-primary">🔄 刷新</button>
+                <button onclick="loadPersons(true)" class="sbtn sbtn-primary">🔄 刷新（重新扫描）</button>
                 <span class="h-5 w-px bg-slate-300 dark:bg-slate-600"></span>
                 <button id="btn-merge-mode" onclick="toggleMergeMode()" class="sbtn">☑ 合并模式</button>
                 <span id="merge-toolbar" class="hidden flex items-center gap-2">
@@ -400,6 +438,92 @@ let personsState={items:[],page:1,pageSize:12};
 let suggestionsSelected=new Set(), suggestionsBusy=false;
 let personMode='normal', mergeSelected=new Set(), splitPersonId=null, splitSelected=new Set();
 let activeTab='search';
+let personsLoaded=false;
+/* 每个面板的「首次自动任务」只在本次页面生命周期内自动执行一次（与人脸身份页
+   personsLoaded 同一范式）：首次切到该面板时触发，之后在其它面板间来回切换
+   不再自动执行任何操作，由用户点页面按钮手动刷新，或 F5 / Ctrl+F5 重新加载页面。
+   状态刻意只放内存、不写 localStorage —— 刷新页面后首次自动任务仍会照常执行。
+   触发即置位：首次自动任务失败也不在切回时自动重试，避免变成"切回来又偷偷跑一遍"。
+   注意 personsLoaded 仍由 loadPersons() 成功后置位（失败时下次切换仍会重试），
+   这是人脸身份页原有语义，本次未改动。 */
+let assetsAutoLoaded=false, suggestionsAutoLoaded=false, llmAutoLoaded=false;
+const tagState={stats:null,loaded:false,ast:null,mode:'both',showNodeTags:true,
+                nodeRules:null,rulesDirty:false};
+
+/* ===== 标签布尔表达式（与后端 app/modules/search/tag_expr.py 同语法同语义） =====
+   只做布尔求值，绝不拼接 SQL；服务端用同一 AST 语义编译成受控谓词。 */
+const TAG_LIMITS={expr:2000,tokens:400,nodes:200,depth:32,tag:64};
+function tagTokenize(s){
+    if(typeof s!=='string') throw new Error('表达式必须是字符串');
+    if(s.length>TAG_LIMITS.expr) throw new Error('表达式过长');
+    const re=/\s*(?:([()&|!~,]|&&|\|\|)|("[^"\n]*"|'[^'\n]*')|([^\s()&|!~,";<>=]+))/g;
+    const out=[]; let m,pos=0;
+    while(pos<s.length){
+        if(!s.slice(pos).trim()) break;
+        re.lastIndex=pos; m=re.exec(s);
+        if(!m||m.index!==pos) throw new Error('非法字符，位置 '+pos);
+        pos=re.lastIndex;
+        if(m[1]){ let op=m[1]; if(op===',')op='|'; else if(op==='&&')op='&'; else if(op==='||')op='|'; else if(op==='~')op='!'; out.push(['OP',op]); }
+        else if(m[2]) out.push(['TAG',m[2].slice(1,-1)]);
+        else { const w=m[3],u=w.toUpperCase(); out.push([(u==='AND'||u==='OR'||u==='NOT')?'OP':'TAG',(u==='AND'||u==='OR'||u==='NOT')?u:w]); }
+    }
+    if(out.length>TAG_LIMITS.tokens) throw new Error('表达式 token 过多');
+    return out;
+}
+function tagParser(t){
+    let i=0,nodes=0,depth=0;
+    const peek=()=>i<t.length?t[i]:[null,null], take=()=>t[i++];
+    const nd=(op,value,left,right)=>{ if(++nodes>TAG_LIMITS.nodes) throw new Error('表达式节点过多'); return {op,value:value||null,left:left||null,right:right||null}; };
+    const unary=()=>{
+        if(peek()[0]==='OP'&&(peek()[1]==='!'||peek()[1]==='NOT')){ take(); return nd('not',null,unary()); }
+        const [k,v]=peek();
+        if(k==='OP'&&v==='('){ take(); if(++depth>TAG_LIMITS.depth) throw new Error('括号嵌套过深'); const n=orExpr(); if(peek()[1]!==')') throw new Error('缺少右括号'); take(); depth--; return n; }
+        if(k==='TAG'){ take(); const tag=(v||'').trim(); if(!tag) throw new Error('标签名不能为空'); if(tag.length>TAG_LIMITS.tag) throw new Error('标签名过长'); return nd('tag',tag); }
+        throw new Error('期望标签或左括号');
+    };
+    const andExpr=()=>{ let n=unary(); while(peek()[0]==='OP'&&(peek()[1]==='&'||peek()[1]==='AND')){ take(); n=nd('and',null,n,unary()); } return n; };
+    const orExpr=()=>{ let n=andExpr(); while(peek()[0]==='OP'&&(peek()[1]==='|'||peek()[1]==='OR')){ take(); n=nd('or',null,n,andExpr()); } return n; };
+    const n=orExpr(); if(i!==t.length) throw new Error('多余内容'); return n;
+}
+function parseTagExprUI(s){ return (!s||!s.trim())?null:tagParser(tagTokenize(s)); }
+function evalTagExpr(n,tags){
+    if(!n) return true;
+    const s=new Set(tags||[]);
+    const go=x=>{ if(!x) return true;
+        if(x.op==='tag') return s.has(x.value);
+        if(x.op==='not') return !go(x.left);
+        const l=go(x.left); return x.op==='and'?(l&&go(x.right)):(l||go(x.right)); };
+    return go(n);
+}
+function exprTags(n){ if(!n) return []; if(n.op==='tag') return [n.value]; return [...new Set([...exprTags(n.left),...exprTags(n.right)])]; }
+/* 节点标签过滤：登记值 + 命名规则命中 - 白名单保护。
+   后端 node_tag_rules.classify() 是权威口径（统计/API 用），这里在结果卡片上
+   用同一份规则做即时判定，覆盖「投影漂移里出现、但 SQLite tags 表没有」的变体。
+   复杂 Python 专有正则在 JS 侧无法编译时一律跳过（服务端预览仍为准），不会误隐藏。 */
+function normTagUI(t){ return String(t==null?'':t).trim().replace(/\s+/g,' '); }
+function isWhitelistedTag(t){
+    const keys=(tagState.nodeRules&&tagState.nodeRules.whitelist_keys)||[];
+    return keys.indexOf(normTagUI(t))>=0;
+}
+function isNodeTagByRule(t){
+    const r=tagState.nodeRules;
+    if(!r||!r.enabled) return false;
+    const s=normTagUI(t);
+    if(!s||s.length>128) return false;
+    return (r.patterns||[]).some(p=>{ try{ return new RegExp('^(?:'+p+')$','i').test(s); }catch(e){ return false; } });
+}
+function isHiddenNodeTag(t){
+    const s=String(t==null?'':t);
+    if(isWhitelistedTag(s)) return false;          // 白名单优先级最高
+    const nt=(tagState.stats&&tagState.stats.node_tags)||[];
+    if(nt.indexOf(s)>=0) return true;              // ingest_all --tags 登记值
+    return isNodeTagByRule(s);                     // 规则命中（含历史变体）
+}
+function visibleTags(it){
+    const arr=it&&it.tags?it.tags:[];
+    if(tagState.showNodeTags||!(tagState.stats||tagState.nodeRules)) return arr;
+    return arr.filter(t=>!isHiddenNodeTag(t));
+}
 
 function switchTab(name){
     activeTab=name;
@@ -407,10 +531,16 @@ function switchTab(name){
     document.getElementById('panel-'+name).classList.remove('hidden'); document.getElementById('panel-'+name).classList.add('block');
     document.querySelectorAll('nav button').forEach(b=>{b.classList.remove('tab-active');b.classList.add('border-transparent','text-slate-500','dark:text-slate-400');});
     const ab=document.getElementById('tab-'+name); ab.classList.add('tab-active'); ab.classList.remove('border-transparent','text-slate-500','dark:text-slate-400');
-    if(name==='assets' && assetsState.total===0) loadAssets(1);
-    if(name==='suggestions') loadSuggestions(1);
-    if(name==='persons') loadPersons();
-    if(name==='llm' && window.initLlmConfig) window.initLlmConfig();
+    /* 首次自动任务：各面板本次页面生命周期内只自动执行一次；之后再切回来一律不动作。
+       手动入口保持原样：资产「查询」、标注审核「加载列表」、LLM 配置「🔄 刷新状态」。
+       llm 分支额外保留 window.initLlmConfig 存在性检查：脚本尚未加载完成时不消耗
+       首次机会，下次切到该面板仍会尝试初始化。 */
+    if(name==='assets' && !assetsAutoLoaded){ assetsAutoLoaded=true; loadAssets(1); }
+    if(name==='suggestions' && !suggestionsAutoLoaded){ suggestionsAutoLoaded=true; loadSuggestions(1); }
+    if(name==='persons' && !personsLoaded) loadPersons();
+    if(name==='llm' && !llmAutoLoaded && window.initLlmConfig){
+        llmAutoLoaded=true; window.initLlmConfig();
+    }
 }
 
 function buildPager(page,totalPages,total,prefix){
@@ -441,14 +571,30 @@ function escHtml(v){ return String(v==null?'':v).replace(/[&<>"']/g,c=>({'&':'&a
 /* ============ 搜索 ============ */
 function clearImageSearch(){ document.getElementById('search-image').value=''; }
 async function doSearch(){
+    // 节点标签来自 tag-stats；异步初始化可能还没回来，这里补一次确保开关生效
+    if(!tagState.loaded) await loadTagStats(false);
     const text=document.getElementById('search-text').value.trim();
     const imageFile=document.getElementById('search-image').files[0];
     const mediaType=document.getElementById('search-media-type').value;
-    const tags=document.getElementById('search-tags').value.split(',').map(t=>t.trim()).filter(t=>t);
-    if(!text && !imageFile && tags.length===0 && !mediaType){ alert('请至少输入文本、上传图片或选择过滤条件'); return; }
+    const expr=document.getElementById('search-tags').value.trim();
+    let ast=null;
+    try{ ast=parseTagExprUI(expr); }
+    catch(e){ alert('标签表达式不合法: '+e.message); return; }
+    tagState.ast=ast;
+    tagState.mode=document.getElementById('search-tag-mode').value;
+    tagState.showNodeTags=document.getElementById('search-show-node-tags').checked;
+    if(!text && !imageFile && !ast && !mediaType){ alert('请至少输入文本、上传图片或选择过滤条件'); return; }
+    // 「仅过滤结果」模式不向后端传任何通道；只有表达式时 /api/search 会 422，
+    // 因此提前给出可读提示，而不是让用户看到一条后端校验错误。
+    if(tagState.mode==='post' && !text && !imageFile && !mediaType){
+        alert('「仅过滤结果」模式需要一个检索通道（文本 / 图片 / 媒体类型）；\n请补充输入，或把作用方式改为「检索 + 结果复核」。');
+        return;
+    }
     const payload={ top_k:parseInt(document.getElementById('search-topk').value), per_asset_limit:1 };
     if(text) payload.semantic_text=text;
-    const filters={}; if(tags.length>0) filters.tags_any=tags; if(mediaType) filters.media_type=mediaType;
+    const filters={}; if(mediaType) filters.media_type=mediaType;
+    // 表达式作为服务端受控谓词参与 prefilter / 独立标签通道（Q9）
+    if(ast && tagState.mode!=='post') filters.tag_expr=expr;
     if(Object.keys(filters).length>0) payload.filters=filters;
     document.getElementById('search-results').innerHTML='<div class="col-span-full text-center py-12 text-slate-500">搜索中...</div>';
     document.getElementById('search-pagination').innerHTML='';
@@ -461,6 +607,10 @@ async function executeSearch(payload){
     let reqBody=payload;
     if(isSmart){
         reqBody={text:payload.semantic_text||null,image:payload.visual_image||null,face_image:payload.face_image||null,enable_rag:true,top_k:payload.top_k};
+        // 智能模式同样要带上表达式/媒体类型：否则 tag_expr 只在结果层生效，
+        // 「仅参与检索」档会静默失效，RAG 总结也会看到未经表达式收窄的结果。
+        if(payload.filters) reqBody.filters=payload.filters;
+        if(payload.per_asset_limit!=null) reqBody.per_asset_limit=payload.per_asset_limit;
         const lp=document.getElementById('search-llm-provider'), lm=document.getElementById('search-llm-model');
         if(lp&&lp.value) reqBody.llm_provider=lp.value;
         if(lm&&lm.value) reqBody.llm_model=lm.value;
@@ -471,6 +621,12 @@ async function executeSearch(payload){
         const data=await res.json();
         if(isSmart){ searchState.items=data.search_result?.items||[]; searchState.ai_summary=data.ai_summary; searchState.cognitive_plan=data.cognitive_plan; }
         else { searchState.items=data.items||[]; searchState.ai_summary=null; searchState.cognitive_plan=null; }
+        // 结果层复核（Q8）：用完整 tags 求值，节点显示开关只影响展示，不影响判定
+        if(tagState.ast && tagState.mode!=='retrieval'){
+            const before=searchState.items.length;
+            searchState.items=searchState.items.filter(it=>evalTagExpr(tagState.ast,it.tags));
+            if(searchState.items.length!==before) console.info('[tag-expr] 结果层复核过滤',before-searchState.items.length,'条');
+        }
         searchState.page=1; renderSearchPage();
     }catch(err){ document.getElementById('search-results').innerHTML=`<div class="col-span-full text-center py-12 text-red-500">搜索失败: ${escHtml(err.message)}</div>`; }
 }
@@ -513,7 +669,7 @@ function renderSearchPage(){
             </div>
             <div class="p-4">
                 <div class="font-semibold truncate mb-2" title="${escHtml(item.title||item.asset_id)}">${escHtml(item.title||item.asset_id.substring(0,8)+'...')}</div>
-                <div class="flex flex-wrap gap-1 mb-3">${(item.tags||[]).slice(0,3).map(t=>`<span class="px-2 py-0.5 rounded text-xs font-medium bg-primary/10 text-primary">${escHtml(t)}</span>`).join('')}${(item.tags||[]).length>3?`<span class="px-2 py-0.5 rounded text-xs bg-slate-100 dark:bg-slate-700 text-slate-500 dark:text-slate-400">+${item.tags.length-3}</span>`:''}</div>
+                <div class="flex flex-wrap gap-1 mb-3">${(()=>{const vt=visibleTags(item);return vt.slice(0,3).map(t=>`<span class="px-2 py-0.5 rounded text-xs font-medium bg-primary/10 text-primary">${escHtml(t)}</span>`).join('')+(vt.length>3?`<span class="px-2 py-0.5 rounded text-xs bg-slate-100 dark:bg-slate-700 text-slate-500 dark:text-slate-400">+${vt.length-3}</span>`:'');})()}</div>
                 <div class="text-xs text-slate-500 dark:text-slate-400 space-y-1">
                     <div class="flex justify-between"><span>综合排名分</span><span class="font-medium text-primary">${(item.rrf_score??0).toFixed(4)}</span></div>
                     ${(item.sources||[]).map(s=>`<div class="flex justify-between"><span>${escHtml(chanName(s.channel))}</span><span class="font-mono">${s.score.toFixed(3)}</span></div>`).join('')}
@@ -530,6 +686,120 @@ function renderSearchPage(){
 }
 function searchGo(p){ const tp=Math.ceil(searchState.items.length/searchState.pageSize)||1; searchState.page=Math.min(Math.max(1,p),tp); renderSearchPage(); window.scrollTo({top:0,behavior:'smooth'}); }
 function searchJump(max){ let t=parseInt(document.getElementById('search-jump').value); if(isNaN(t))t=1; searchGo(Math.min(Math.max(1,t),max)); }
+
+/* ============ 标签参考（离线统计 + 页面触发扫描） ============ */
+async function loadTagStats(showPanel){
+    const hint=document.getElementById('tag-stats-hint');
+    try{
+        const res=await fetch(`${API_BASE}/api/admin/tag-stats`);
+        if(!res.ok) throw new Error('HTTP '+res.status);
+        const d=await res.json();
+        // 统计文件尚未生成时服务端仍返回 node_tags：保留它，
+        // 否则「显示节点信息」开关在首次扫描标签之前完全失效。
+        tagState.stats=d.available?d:{node_tags:d.node_tags||[]}; tagState.loaded=true;
+        if(d.node_tag_rules) tagState.nodeRules=d.node_tag_rules;
+        if(tagState.stats&&d.node_tags) tagState.stats.node_tags=d.node_tags;
+        if(hint) hint.textContent=d.available?`标签统计 ${d.total_tags} 个 / ${d.total_links} 条关联`:'尚无标签统计';
+        if(showPanel){
+            const p=document.getElementById('tag-stats-panel');
+            p.classList.toggle('hidden');
+        }
+        renderTagStats(); renderNodeTagRules();
+        if(!d.available && showPanel && hint) hint.textContent=d.hint||'尚无标签统计';
+    }catch(err){ if(hint) hint.textContent='标签统计读取失败: '+err.message; }
+}
+async function refreshTagStats(){
+    const hint=document.getElementById('tag-stats-hint');
+    if(hint) hint.textContent='正在扫描全库标签...';
+    try{
+        const res=await fetch(`${API_BASE}/api/admin/tag-stats/refresh`,{method:'POST'});
+        const d=await res.json();
+        if(!res.ok) throw new Error(d.detail?.error||('HTTP '+res.status));
+        tagState.stats=d; if(d.node_tag_rules) tagState.nodeRules=d.node_tag_rules;
+        tagState.loaded=true;
+        if(hint) hint.textContent=`已扫描：${d.total_tags} 个标签 / ${d.total_links} 条关联`;
+        document.getElementById('tag-stats-panel').classList.remove('hidden');
+        renderTagStats(); renderNodeTagRules();
+    }catch(err){ if(hint) hint.textContent='扫描失败: '+err.message; }
+}
+function renderTagStats(){
+    const body=document.getElementById('tag-stats-body'); if(!body) return;
+    const d=tagState.stats;
+    if(!d){ body.innerHTML='<span class="text-slate-400">尚未生成标签统计，点击「🔄 扫描标签」生成，或运行 <code>python scripts/tag_stats.py</code>。</span>'; return; }
+    if(!d.tags){
+        const n=(d.node_tags||[]).map(t=>`<span class="px-2 py-0.5 rounded text-xs bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300">${escHtml(t)}</span>`).join(' ');
+        body.innerHTML=`<div class="mb-2">节点标签：${n||'<span class="text-slate-400">（未登记）</span>'}</div>
+            <div class="text-slate-400">标签统计尚未生成，点击「🔄 扫描标签」或运行 <code>python scripts/tag_stats.py</code> 查看全库标签与频数。</div>`;
+        return;
+    }
+    const node=(d.node_tags||[]).map(t=>`<span class="px-2 py-0.5 rounded text-xs bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300">${escHtml(t)}</span>`).join(' ');
+    // 用 JSON.stringify 生成 JS 字符串字面量再 escHtml 放进双引号属性：
+    // 直接拼 '${name}' 时，标签里的单引号经 escHtml 解码后会破坏 JS 语法/可注入。
+    // 节点标签（登记值 + 规则命中 - 白名单）不进入内容标签 chips，避免误当筛选条件
+    const content=(d.tags||[]).filter(t=>!isHiddenNodeTag(t.name));
+    const hiddenN=(d.tags||[]).length-content.length;
+    const chips=content.slice(0,60).map(t=>`<button onclick="appendTagExpr(${escHtml(JSON.stringify(String(t.name)))})" class="px-2 py-0.5 rounded text-xs bg-primary/10 text-primary hover:bg-primary/20" title="点击加入表达式">${escHtml(t.name)} <span class="opacity-60">${t.count}</span></button>`).join(' ');
+    const more=content.length>60?`<div class="mt-2 text-xs text-slate-400">仅显示频数最高的 60 个，完整清单见 ${escHtml(d.data_dir||'')}/tag_stats.json</div>`:'';
+    body.innerHTML=`<div class="mb-2">共 <b>${d.total_tags}</b> 个标签 / <b>${d.total_links}</b> 条资产-标签关联；生成于 ${escHtml(d.generated_at||'')}</div>
+        <div class="mb-2">节点标签（已隐藏 ${hiddenN} 个）：${node||'<span class="text-slate-400">（未登记，由 ingest_all.py --tags 自动写入）</span>'}</div>
+        <div class="text-xs text-slate-500 mb-2">点击标签即可以 AND 加入表达式；也可直接输入 AND / OR / NOT / 括号组合。</div>
+        <div class="flex flex-wrap gap-1">${chips||'<span class="text-slate-400">无标签</span>'}</div>${more}`;
+}
+function appendTagExpr(t){
+    const el=document.getElementById('search-tags'); const cur=el.value.trim();
+    el.value=cur?(cur+' AND '+t):t;
+    el.focus();
+}
+
+/* ============ 节点标签：命名规则 + 白名单（与后端 node_tag_rules 同口径） ============ */
+function splitRuleLines(s){
+    return String(s||'').replace(/\r/g,'\n').replace(/,/g,'\n').split('\n').map(x=>x.trim()).filter(Boolean);
+}
+function fillNodeRuleForm(){
+    const r=tagState.nodeRules; if(!r) return;
+    const en=document.getElementById('node-rules-enabled');
+    const ps=document.getElementById('node-rules-patterns');
+    const wl=document.getElementById('node-rules-whitelist');
+    if(en) en.checked=!!r.enabled;
+    if(ps) ps.value=(r.patterns||[]).join('\n');
+    if(wl) wl.value=(r.whitelist||[]).join('\n');
+    tagState.rulesDirty=false;
+}
+function renderNodeTagRules(){
+    const box=document.getElementById('node-rules-preview'); if(!box) return;
+    const r=tagState.nodeRules;
+    if(!r){ box.innerHTML='<span class="text-slate-400">规则视图未加载（点「🏷️ 标签参考」或「🔄 扫描标签」）。</span>'; return; }
+    if(!tagState.rulesDirty) fillNodeRuleForm();
+    const tags=(r.node_tags||[]).map(t=>`<span class="px-2 py-0.5 rounded text-xs bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300">${escHtml(t)}</span>`).join(' ');
+    const prot=(r.whitelisted_protected||[]).map(t=>`<span class="px-2 py-0.5 rounded text-xs bg-green-100 text-green-800 dark:bg-green-900/40 dark:text-green-300">${escHtml(t)}</span>`).join(' ');
+    const bad=(r.invalid_patterns||[]).length?`<div class="mt-1 text-red-500">已忽略非法规则: ${escHtml((r.invalid_patterns||[]).slice(0,3).join('；'))}</div>`:'';
+    const err=r.error?`<div class="mt-1 text-red-500">${escHtml(r.error)}</div>`:'';
+    box.innerHTML=`<div>规则 <b>${(r.patterns||[]).length}</b> 条 / 白名单 <b>${(r.whitelist||[]).length}</b> 个；
+        库内 <b>${r.total_tags||0}</b> 个标签中，规则命中 <b>${(r.rule_matched||[]).length}</b> 个，
+        合计隐藏 <b>${(r.node_tags||[]).length}</b> 个节点标签${r.enabled?'':'（规则已关闭，仅按登记值）'}。</div>
+        <div class="mt-1">${tags||'<span class="text-slate-400">（无）</span>'}</div>
+        <div class="mt-1">白名单保护: ${prot||'<span class="text-slate-400">（无）</span>'}</div>${bad}${err}`;
+}
+async function saveNodeTagRules(reset){
+    const hint=document.getElementById('node-rules-hint');
+    const body=reset?{reset:true}:{
+        enabled:document.getElementById('node-rules-enabled').checked,
+        patterns:splitRuleLines(document.getElementById('node-rules-patterns').value),
+        whitelist:splitRuleLines(document.getElementById('node-rules-whitelist').value)
+    };
+    try{
+        const res=await fetch(`${API_BASE}/api/admin/node-tag-rules`,{
+            method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+        const d=await res.json();
+        if(!res.ok) throw new Error(d.detail?.detail||d.detail?.error||('HTTP '+res.status));
+        tagState.nodeRules=d.node_tag_rules;
+        if(tagState.stats) tagState.stats.node_tags=d.node_tags;
+        tagState.rulesDirty=false;
+        fillNodeRuleForm(); renderNodeTagRules(); renderTagStats();
+        if(hint) hint.textContent=reset?'已恢复默认规则':'已保存规则';
+    }catch(err){ if(hint) hint.textContent='保存失败: '+err.message; }
+}
+function resetNodeTagRules(){ saveNodeTagRules(true); }
 
 /* ============ 资产（服务端分页） ============ */
 async function loadAssets(page=1){
@@ -627,14 +897,18 @@ async function approveSuggestion(id){ try{ const res=await fetch(`${API_BASE}/ap
 async function rejectSuggestion(id){ try{ const res=await fetch(`${API_BASE}/api/admin/suggestions/${id}/reject?reviewer=admin`,{method:'POST'}); if(!res.ok)throw new Error('操作失败'); loadSuggestions(suggestionsState.page); }catch(err){alert('拒绝失败: '+err.message);} }
 
 /* ============ 人脸身份（客户端分页 + 合并/拆分） ============ */
-async function loadPersons(){
+async function loadPersons(force){
+    // 首次进入自动加载一次；之后仅点「🔄 刷新」(force=true) 才重新扫描
+    if(!force && personsLoaded) return;
     const list=document.getElementById('persons-list');
     list.innerHTML='<div class="col-span-full text-center py-12 text-slate-500">加载中...</div>';
     document.getElementById('persons-pagination').innerHTML='';
     try{
         const res=await fetch(`${API_BASE}/api/admin/persons`);
+        if(!res.ok) throw new Error('HTTP '+res.status);
         const data=await res.json();
         personsState.items=data||[]; personsState.page=1; renderPersonsPage();
+        personsLoaded=true;   // 失败时不置位，下次切换仍会重试
     }catch(err){ list.innerHTML=`<div class="col-span-full text-center py-12 text-red-500">加载失败: ${err.message}</div>`; }
 }
 function renderPersonsPage(){
@@ -691,12 +965,12 @@ function toggleMergeMode(){ if(personMode==='merge'){ cancelMergeMode(); return;
 function cancelMergeMode(){ personMode='normal'; mergeSelected.clear(); document.getElementById('btn-merge-mode').classList.remove('bg-primary','text-white'); document.getElementById('merge-toolbar').classList.add('hidden'); renderPersonsPage(); }
 function toggleMergeSelect(pid){ if(personMode!=='merge')return; if(mergeSelected.has(pid)) mergeSelected.delete(pid); else mergeSelected.add(pid); updateMergeToolbar(); renderPersonsPage(); }
 function updateMergeToolbar(){ const cnt=mergeSelected.size; document.getElementById('merge-count').textContent=`已选 ${cnt}`; const sel=document.getElementById('merge-target'); sel.innerHTML=[...mergeSelected].map(pid=>`<option value="${escHtml(pid)}">${escHtml(pid)}</option>`).join(''); sel.disabled=cnt<2; }
-async function executeMerge(){ if(mergeSelected.size<2){ alert('至少选择 2 个身份'); return; } const target=document.getElementById('merge-target').value; const sources=[...mergeSelected].filter(p=>p!==target); if(!target){ alert('请选择保留的目标身份'); return; } if(sources.length===0){ alert('合并来源为空，请检查选择'); return; } const payload={target,sources}; if(!confirm(`确认将 ${sources.length} 个身份合并到 ${target}？\n合并后不可自动撤销。`))return; try{ const res=await fetch(`${API_BASE}/api/admin/persons/merge`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}); const data=await res.json(); if(res.ok && data.status==='ok') alert(`✓ 合并成功：${data.merged_faces} 张人脸已归入 ${target}`); else alert('✗ 合并失败:\n'+JSON.stringify(data.detail||data,null,2)); }catch(e){ alert('请求失败: '+e.message); } cancelMergeMode(); loadPersons(); }
+async function executeMerge(){ if(mergeSelected.size<2){ alert('至少选择 2 个身份'); return; } const target=document.getElementById('merge-target').value; const sources=[...mergeSelected].filter(p=>p!==target); if(!target){ alert('请选择保留的目标身份'); return; } if(sources.length===0){ alert('合并来源为空，请检查选择'); return; } const payload={target,sources}; if(!confirm(`确认将 ${sources.length} 个身份合并到 ${target}？\n合并后不可自动撤销。`))return; try{ const res=await fetch(`${API_BASE}/api/admin/persons/merge`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}); const data=await res.json(); if(res.ok && data.status==='ok') alert(`✓ 合并成功：${data.merged_faces} 张人脸已归入 ${target}`); else alert('✗ 合并失败:\n'+JSON.stringify(data.detail||data,null,2)); }catch(e){ alert('请求失败: '+e.message); } cancelMergeMode(); loadPersons(true); }
 function enterSplitMode(pid){ personMode='split'; splitPersonId=pid; splitSelected.clear(); mergeSelected.clear(); document.getElementById('split-toolbar').classList.remove('hidden'); document.getElementById('merge-toolbar').classList.add('hidden'); document.getElementById('btn-merge-mode').classList.remove('bg-primary','text-white'); updateSplitToolbar(); renderPersonsPage(); setTimeout(()=>{ document.getElementById('panel-persons').scrollIntoView({behavior:'smooth'}); },100); }
 function cancelSplitMode(){ personMode='normal'; splitPersonId=null; splitSelected.clear(); document.getElementById('split-toolbar').classList.add('hidden'); renderPersonsPage(); }
 function toggleSplitFace(fid){ if(personMode!=='split')return; if(splitSelected.has(fid)) splitSelected.delete(fid); else splitSelected.add(fid); updateSplitToolbar(); renderPersonsPage(); }
 function updateSplitToolbar(){ const info=document.getElementById('split-info'); if(splitPersonId && splitSelected.size>0){ info.textContent=`从 ${splitPersonId} 拆出 ${splitSelected.size} 张人脸`; } else { info.textContent=`点击人脸缩略图选择要拆出的（当前 ${splitSelected.size} 张）`; } }
-async function executeSplit(){ if(!splitPersonId || splitSelected.size===0){ alert('请先选择要拆出的人脸'); return; } if(!confirm(`确认将 ${splitSelected.size} 张人脸从 ${splitPersonId} 拆为新身份？`))return; try{ const res=await fetch(`${API_BASE}/api/admin/persons/split`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({person_id:splitPersonId,face_ids:[...splitSelected]})}); const data=await res.json(); if(res.ok && data.status==='ok') alert(`✓ 拆分成功：${data.moved_faces} 张人脸 → ${data.new_person_id}`); else alert('✗ 拆分失败:\n'+JSON.stringify(data.detail||data,null,2)); }catch(e){ alert('请求失败: '+e.message); } cancelSplitMode(); loadPersons(); }
+async function executeSplit(){ if(!splitPersonId || splitSelected.size===0){ alert('请先选择要拆出的人脸'); return; } if(!confirm(`确认将 ${splitSelected.size} 张人脸从 ${splitPersonId} 拆为新身份？`))return; try{ const res=await fetch(`${API_BASE}/api/admin/persons/split`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({person_id:splitPersonId,face_ids:[...splitSelected]})}); const data=await res.json(); if(res.ok && data.status==='ok') alert(`✓ 拆分成功：${data.moved_faces} 张人脸 → ${data.new_person_id}`); else alert('✗ 拆分失败:\n'+JSON.stringify(data.detail||data,null,2)); }catch(e){ alert('请求失败: '+e.message); } cancelSplitMode(); loadPersons(true); }
 
 
 /* ============ 对账报告 ============ */
@@ -819,7 +1093,7 @@ function loadViewerItem(){
     document.getElementById('viewer-title').textContent = it.title||it.asset_id||it.face_id||'';
     const info=[];
     if(it.file_path) info.push(it.file_path.split(/[/\\]/).pop());
-    if(it.tags && it.tags.length) info.push(it.tags.join(', '));
+    const vt=visibleTags(it); if(vt.length) info.push(vt.join(', '));
     if(it.score!==undefined && it.score!==null) info.push('score '+Number(it.score).toFixed(3));
     if(it.timestamp!==undefined && it.timestamp!==null) info.push(Number(it.timestamp).toFixed(1)+'s');
     info.push(`${viewerIndex+1} / ${viewerItems.length}`);
@@ -963,6 +1237,7 @@ document.addEventListener('keydown',function(e){
 
 initTheme();
 switchTab('search');
+loadTagStats(false);   // 静默加载，供「显示节点信息」开关与标签参考使用
 </script>
 <!-- === 对账报告独立修复补丁（放在 </body> 之前） === -->
 <script>

@@ -11,7 +11,7 @@ from typing import Callable
 from sqlalchemy import select
 
 from app.infra.models import AnnotationSuggestion, Asset, AssetTag, Tag
-from app.infra.lancedb_client import sync_projection
+from app.infra.lancedb_client import sync_projection_all
 
 
 def _now() -> str:
@@ -86,8 +86,13 @@ class AnnotationService:
             a.description = value
 
 
-def build_index_propagator(session_factory, tbl):
-    """回写后把最新 tags / is_searchable 等同步到 LanceDB 过滤投影。"""
+def build_index_propagator(session_factory, tbl, face_tbl=None):
+    """回写后把最新 tags / is_searchable 等同步到 LanceDB 过滤投影。
+
+    face_tbl 可选（默认 None = 原来的单表行为）；传入时同步 face_vectors，
+    否则人脸通道的 is_searchable/tags 会与 SQLite 权威值漂移。
+    注意：propagator 用**新 session** 读取，天然拿到触发器置位后的真实值。
+    """
     def propagate(asset_id: str):
         with session_factory() as s:
             a = s.get(Asset, asset_id)
@@ -95,6 +100,8 @@ def build_index_propagator(session_factory, tbl):
                 return
             tags = s.execute(select(Tag.name).join(AssetTag, AssetTag.tag_id == Tag.tag_id)
                              .where(AssetTag.asset_id == asset_id)).scalars().all()
-        sync_projection(tbl, asset_id, tags=list(tags), duration=a.duration,
-                        has_mosaic=a.has_mosaic, is_searchable=a.is_searchable)
+            projection = dict(tags=list(tags), duration=a.duration,
+                              has_mosaic=bool(a.has_mosaic),
+                              is_searchable=bool(a.is_searchable))
+        sync_projection_all(tbl, face_tbl, asset_id, **projection)
     return propagate

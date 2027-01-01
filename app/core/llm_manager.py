@@ -577,6 +577,37 @@ def auto_takeover_if_enabled() -> dict:
     return out
 
 
+def _probe_pull_error(base: str, model: str, cfg: dict, provider: str,
+                      orig_exc: Exception) -> str | None:
+    """流式拉取在「拿到响应头之前」就被本机中止时，取回服务端真实的 HTTP 错误。
+
+    Windows 上 `httpx.stream()` 可能直接抛 ReadError([WinError 10053])，此时
+    with 块从未进入、`resp` 一直是 None，响应头兜底也拿不到状态码；用户看到的
+    只剩「拉取失败（...）：ReadError: [WinError 10053]」，真实的 HTTP 404 与
+    `{"error":"model not found"}` 被完全掩盖（上一轮修复只覆盖了 iter_bytes()
+    中途断流的时序，没覆盖 stream() 自身抛错的时序）。
+
+    对策：用**一条新连接**做一次非流式短超时 POST。/api/pull 的 `stream=False`
+    本来就是一次性响应，非流式读取按 Content-Length 精确定界、不依赖 EOF，
+    跨平台都能拿到完整状态码与响应体。仅在「连响应头都没拿到」时调用一次；
+    对 404/模型不存在无副作用，绝不用来重试可能已开始的长任务。探测本身失败
+    一律返回 None，由调用方给出可读兜底，绝不把探测异常抛给上层。
+    """
+    try:
+        r = httpx.post(f"{base}/api/pull",
+                       json={"model": model, "stream": False}, timeout=10.0,
+                       **ps.client_kwargs(proxy_for(cfg, provider, base)))
+        # 探测只为取回「真实 HTTP 错误」；若服务其实正常（2xx），绝不把成功响应
+        # 伪装成错误返回，交给调用方给出可读兜底。
+        if r.status_code < 400:
+            return None
+        text = r.text[:200]
+        return (f"HTTP {r.status_code}: "
+                f"{text or (type(orig_exc).__name__ + ': ' + str(orig_exc))}")
+    except Exception:
+        return None
+
+
 def pull_model(provider: str, model: str) -> dict:
     """ollama 模型管理：POST /api/pull 拉取模型（长任务，流式响应只读首段）。"""
     if not model:
@@ -584,21 +615,42 @@ def pull_model(provider: str, model: str) -> dict:
     cfg = load_config()
     base = (cfg.get("base_urls") or {}).get(provider) or ollama_endpoint(cfg)
     base = base.rstrip("/").removesuffix("/v1")
+    body = b""
+    resp = None
     try:
-        body = b""
         with httpx.stream("POST", f"{base}/api/pull",
                           json={"model": model, "stream": False}, timeout=600.0,
-                          **ps.client_kwargs(proxy_for(cfg, provider, base))) as r:
+                          **ps.client_kwargs(proxy_for(cfg, provider, base))) as resp:
             # 流式响应必须先 read/iter_bytes 才能访问内容，否则 r.text 抛 ResponseNotRead，
             # 会把真实的 HTTP 404/错误信息掩盖成 "ResponseNotRead"。
-            for chunk in r.iter_bytes():
+            for chunk in resp.iter_bytes():
                 body += chunk
                 if len(body) > 4096:
                     break
-            if r.status_code != 200:
+            if resp.status_code != 200:
                 return {"ok": False,
-                        "error": f"HTTP {r.status_code}: {body.decode('utf-8', 'replace')[:200]}"}
+                        "error": f"HTTP {resp.status_code}: {body.decode('utf-8', 'replace')[:200]}"}
         return {"ok": True, "provider": provider, "model": model,
                 "detail": body.decode("utf-8", "replace")[:300]}
+    except httpx.HTTPError as e:
+        # Windows 上服务端提前关闭/中止连接时，iter_bytes() 会抛
+        # ReadError([WinError 10053] 已建立的连接被中止)。此时响应头往往已经读到，
+        # 优先用「真实状态码 + 已读响应片段」构造可读错误：既不让 HTTP 404 被连接
+        # 异常掩盖，也不把裸 WinError 当作唯一产物返回给调用方。
+        status = getattr(resp, "status_code", None)
+        partial = body.decode("utf-8", "replace")[:200]
+        if status is not None:
+            return {"ok": False,
+                    "error": f"HTTP {status}: {partial or (type(e).__name__ + ': ' + str(e))}"}
+        if partial:
+            return {"ok": False, "error": f"HTTP ?: {partial}"}
+        # ★ resp 为 None：httpx.stream() 自身在响应头到达前就抛了 ReadError
+        #   （Windows WSAECONNABORTED/10053 的真实时序）。用新连接非流式探测
+        #   取回真实 HTTP 错误，避免 404 与响应体被裸 WinError 掩盖。
+        probed = _probe_pull_error(base, model, cfg, provider, e)
+        if probed is not None:
+            return {"ok": False, "error": probed}
+        return {"ok": False,
+                "error": f"拉取失败（{provider}/{model} @ {base}）：{type(e).__name__}: {e}"}
     except Exception as e:
         return {"ok": False, "error": f"{type(e).__name__}: {e}"}

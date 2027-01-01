@@ -76,12 +76,20 @@ $PY scripts/init_db.py >> "$LOG" 2>&1; guard $? || exit $?
 step "2/8 投影对齐"
 $PY scripts/resync_projection.py --apply --no-optimize >> "$LOG" 2>&1; guard $? || exit $?
 
+# 在线回收（可选，默认 0=关闭；大批量入库时设 64 压低磁盘峰值）
+RECLAIM_ARGS=()
+if [ "${MS_RECLAIM_EVERY:-0}" != "0" ]; then
+  RECLAIM_ARGS=(--reclaim-every "$MS_RECLAIM_EVERY" --final-reclaim)
+fi
+
 step "3/8 补扫入库"
+# --no-optimize 会整块跳过 maybe_optimize_tbl，旧的 --optimize-min-interval 1800 在此步无效，已移除
 $PY scripts/ingest_all.py "$SAMPLES" --tags "$NODE_ID" --faces --faces-video \
-    --batch 16 --no-optimize --optimize-min-interval 1800 >> "$LOG" 2>&1; guard $? || exit $?
+    --batch 16 --no-optimize "${RECLAIM_ARGS[@]}" >> "$LOG" 2>&1; guard $? || exit $?
 
 step "4/8 人脸入库与聚类"
-$PY scripts/ingest_faces.py "$SAMPLES" --video --batch 16 --optimize-min-interval 1800 >> "$LOG" 2>&1; guard $? || exit $?
+# 此步未给 --no-optimize，--optimize-min-interval 1800 是有效的跨进程 optimize 时间窗，保留
+$PY scripts/ingest_faces.py "$SAMPLES" --video --batch 16 --optimize-min-interval 1800 "${RECLAIM_ARGS[@]}" >> "$LOG" 2>&1; guard $? || exit $?
 $PY scripts/cluster_faces.py --eps 0.6 --min-samples 2 --metric cosine --batch 500 >> "$LOG" 2>&1; guard $? || exit $?
 
 step "5/8 VLM 标注"
@@ -94,7 +102,7 @@ else
 fi
 
 step "6/8 批准建议"
-$PY scripts/approve_all_ai.py --no-optimize --optimize-min-interval 1800 >> "$LOG" 2>&1; guard $? || exit $?
+$PY scripts/approve_all_ai.py --no-optimize >> "$LOG" 2>&1; guard $? || exit $?
 
 step "7/8 投影/索引/对账"
 $PY scripts/resync_projection.py --apply --no-optimize >> "$LOG" 2>&1; guard $? || exit $?

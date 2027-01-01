@@ -152,9 +152,16 @@ class CognitiveService:
 
         # filters：不修改调用方传入的 dict
         filters = dict(src.get("filters") or {})
-        merged_tags = list(dict.fromkeys(
-            [str(t).strip() for t in (filters.get("tags_any") or []) if str(t).strip()]
-            + list(plan.tags)))
+        # 用户显式写了标签表达式时以表达式为准：AI 提取的标签只作展示，
+        # 不再并进 tags_any —— 否则会被 compile_filters 以 AND 追加，
+        # 把用户写好的 `cat OR dog` 意外收窄成「还要命中 AI 标签」。
+        if filters.get("tag_expr"):
+            merged_tags = [str(t).strip() for t in (filters.get("tags_any") or [])
+                           if str(t).strip()]
+        else:
+            merged_tags = list(dict.fromkeys(
+                [str(t).strip() for t in (filters.get("tags_any") or []) if str(t).strip()]
+                + list(plan.tags)))
         if merged_tags:
             filters["tags_any"] = merged_tags
         if plan.media_type:
@@ -180,8 +187,12 @@ class CognitiveService:
         visual = src.get("visual_image") or None
         face = src.get("face_image") or None
 
-        if not any([text, visual, face, merged_tags, filters.get("media_type")]):
-            raise ValueError("智能搜索需要至少一个有效输入（文本 / 图片 / 标签）")
+        if not any([text, visual, face, merged_tags, filters.get("media_type"),
+                    filters.get("tag_expr"), filters.get("tags_all"),
+                    filters.get("has_mosaic") is not None,
+                    filters.get("duration_gte") is not None,
+                    filters.get("duration_lte") is not None]):
+            raise ValueError("智能搜索需要至少一个有效输入（文本 / 图片 / 标签 / 过滤条件）")
 
         kwargs = dict(
             semantic_text=text, visual_image=visual, face_image=face,

@@ -18,7 +18,8 @@ from app.core import graceful_exit as graceful
 from app.infra.db import SessionLocal
 from app.infra.models import AnnotationSuggestion, Asset, AssetTag, Tag, _now
 from app.infra.lancedb_client import (
-    connect, ensure_media_table, maybe_optimize as maybe_optimize_tbl, sync_projections,
+    connect, ensure_face_table, ensure_media_table,
+    maybe_optimize as maybe_optimize_tbl, maybe_reclaim, sync_projections_all,
 )
 
 
@@ -38,9 +39,16 @@ def _run():
                     help="跳过本脚本末尾 optimize，由巡检收尾点统一整理（默认 False=现状）")
     ap.add_argument("--optimize-min-interval", type=float, default=0,
                     help="Q5-B 跨进程 optimize 时间窗秒数，0=现状")
+    ap.add_argument("--final-reclaim", action="store_true",
+                    help="末尾额外回收旧 data files（0=关闭，默认行为不变）")
     args = ap.parse_args()
+    if args.no_optimize and args.optimize_min_interval:
+        print(f"⚠ --no-optimize 已跳过末尾 optimize，"
+              f"--optimize-min-interval {args.optimize_min_interval} 本次不生效（可省略该参数）")
 
-    tbl = ensure_media_table(connect())
+    db = connect()
+    tbl = ensure_media_table(db)
+    ftbl = ensure_face_table(db)      # 人脸通道同样受 is_searchable/tags 投影约束
 
     with SessionLocal() as s:
         q = select(AnnotationSuggestion).where(
@@ -85,6 +93,14 @@ def _run():
                 n_desc += 1
             affected.add(sg.asset_id)
         s.commit()
+        # ★ 修复：SessionLocal 为 expire_on_commit=False，且 is_searchable 由 SQLite
+        #   触发器在数据库层置位（trg_asset_tags_ai / trg_assets_searchable_au）。
+        #   循环里 description 分支会先把 Asset 载入 identity map，若 tag 建议排在
+        #   其后（annotate_vlm.do_apply 正是 description 先、tags 后），触发器置 1
+        #   后 ORM 对象仍持有旧值 0；commit 后再 s.get() 命中缓存 → 投影写回 False，
+        #   造成「SQLite 可搜索、LanceDB 不可搜索」的单向漂移，资产检索不到。
+        #   expire_all() 让后续 s.get() 从数据库重新加载，读回触发器后的真实值。
+        s.expire_all()
         print(f"已批准 tag {n_tag} / description {n_desc}，涉及 {len(affected)} 资产")
 
         # Q1/Q2：N 次「逐资产全行读 + merge_insert」→ 1 次批量读 + 分块写 + 无漂移跳过；
@@ -102,13 +118,26 @@ def _run():
                             "has_mosaic": a.has_mosaic, "is_searchable": a.is_searchable}
             if i % 100 == 0:
                 print(f"  投影同步 {i}/{len(affected)}")
-        n = sync_projections(tbl, updates, batch=args.batch)
-        print(f"  投影回写 {n} 行（{len(updates)} 个资产，无漂移行已跳过）")
+        # 目标值全部取自 SQLite 真实字段；media_vectors 与 face_vectors 同步，
+        # 避免人脸通道的 tags/is_searchable 投影长期漂移。
+        n = sync_projections_all(tbl, ftbl, updates, batch=args.batch)
+        print(f"  投影回写 {n} 行（{len(updates)} 个资产，两表无漂移行已跳过）")
         if not args.no_optimize:
-            try:
-                maybe_optimize_tbl(tbl, min_interval=args.optimize_min_interval)
-            except Exception:
-                pass
+            for t in (tbl, ftbl):
+                if t is None:
+                    continue
+                try:
+                    maybe_optimize_tbl(t, min_interval=args.optimize_min_interval)
+                except Exception:
+                    pass
+        if args.final_reclaim:
+            for t in (tbl, ftbl):
+                if t is None:
+                    continue
+                r = maybe_reclaim(t, min_interval=0, print_skip=False)
+                if r:
+                    print(f"  [FINAL-RECLAIM] {r.get('key')}: "
+                          f"{'OK' if r.get('ok') else 'SKIP'} {r.get('detail', '')[:160]}")
         print("✓ 投影同步完成")
 
 

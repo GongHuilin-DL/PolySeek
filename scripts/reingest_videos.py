@@ -1,6 +1,9 @@
 # scripts/reingest_videos.py
 """专门重新处理视频资产：场景检测 + 抽帧 + 嵌入。
-不影响已有的图片资产。会先删除该视频在 media_vectors 中的旧行，再重新写入。
+不影响已有的图片资产。**新帧全部算完后**才删该视频在 media_vectors 中的旧行再写入；
+解码/嵌入失败或原文件缺失时保留已有向量行，绝不先删后算。
+
+★ 本地原文件缺失（删除/移动/重命名/掉线）的资产默认保留，不参与处理、不删任何行。
 """
 import sys
 from pathlib import Path
@@ -11,6 +14,7 @@ import cv2
 from PIL import Image
 from sqlalchemy import select
 
+from app.core import graceful_exit as graceful
 from app.core.config import settings
 from app.core.embeddings import SigLIP2Embedder
 from app.core.scene_detector import detect_scenes
@@ -22,6 +26,10 @@ from app.infra.models import Asset, AssetTag, Tag
 def process_video(asset: Asset, embedder: SigLIP2Embedder, tbl, target_fps: float = 1.0):
     """处理单个视频：场景检测 + 抽帧 + 嵌入。"""
     print(f"\n处理视频: {Path(asset.file_path).name}")
+    # ★ 原文件缺失（可能删除/移动/重命名/掉线）→ 直接保留现有向量，不做任何删除
+    if not Path(asset.file_path).is_file():
+        print("  [SKIP] 原文件缺失，保留已有向量行")
+        return 0
 
     # 1. 场景检测
     try:
@@ -41,14 +49,7 @@ def process_video(asset: Asset, embedder: SigLIP2Embedder, tbl, target_fps: floa
             .where(AssetTag.asset_id == asset.asset_id)
         ).scalars().all()
 
-    # 3. 删除旧的视频帧
-    try:
-        tbl.delete(f"asset_id = {sql_lit(asset.asset_id)}")
-        print(f"  已删除旧帧")
-    except Exception:
-        pass  # 可能本来就没有
-
-    # 4. 抽帧 + 嵌入
+    # 3. 抽帧 + 嵌入（先算完，绝不先删旧帧）
     cap = cv2.VideoCapture(str(asset.file_path))
     if not cap.isOpened():
         print(f"  ❌ 无法打开视频")
@@ -101,20 +102,29 @@ def process_video(asset: Asset, embedder: SigLIP2Embedder, tbl, target_fps: floa
 
     cap.release()
 
-    if rows:
-        # 使用 merge_insert 写入
-        (tbl.merge_insert("vector_id")
-         .when_matched_update_all()
-         .when_not_matched_insert_all()
-         .execute(rows))
-        print(f"  ✓ 写入 {len(rows)} 帧到 LanceDB")
-    else:
-        print(f"  ⚠ 未提取到任何帧")
-
+    if not rows:
+        print("  ⚠ 未提取到任何帧，保留原有向量行不做删除")
+        return 0
+    # 新帧已全部算完 → 才删旧行；与 app/core/ingest.py::_video_rows 同一安全语义
+    try:
+        tbl.delete(f"asset_id = {sql_lit(asset.asset_id)}")
+        print("  已删除旧帧")
+    except Exception as e:
+        print(f"  [WARN] 清理旧帧失败: {type(e).__name__}: {e}")
+    (tbl.merge_insert("vector_id")
+     .when_matched_update_all()
+     .when_not_matched_insert_all()
+     .execute(rows))
+    print(f"  ✓ 写入 {len(rows)} 帧到 LanceDB")
     return len(rows)
 
 
 def main():
+    with graceful.script_guard():
+        _run()
+
+
+def _run():
     ap = argparse.ArgumentParser()
     ap.add_argument("--fps", type=float, default=1.0, help="抽帧频率（帧/秒）")
     ap.add_argument("--asset-id", type=str, help="只处理指定 asset_id")
@@ -149,6 +159,7 @@ def main():
     # 4. 逐个处理
     total_frames = 0
     for v in videos:
+        graceful.checkpoint("reingest_videos:video")
         try:
             n = process_video(v, embedder, tbl, target_fps=args.fps)
             total_frames += n
